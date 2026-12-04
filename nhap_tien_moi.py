@@ -10,8 +10,8 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 DENOMINATIONS = [500000, 200000, 100000, 50000, 20000, 10000, 5000, 2000, 1000]
-GDV_CODES = {"990.1.gdv", "990.3.gdv", "990.6.gdv", "990.7.gdv"}
-HUB_CODES = {"990.1", "990.3", "990.6", "990.7"}
+GDV_CODES = {"990.1.gdv", "990.3.gdv", "990.5.gdv", "990.6.gdv", "990.7.gdv"}
+HUB_CODES = {"990.1", "990.3", "990.5", "990.6", "990.7"}
 
 GSHEET_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -177,10 +177,27 @@ def _df_to_worksheet(ws, df):
 
 
 def _norm_ma_dv(val):
+    """Chuẩn hóa mã khi đối chiếu với MA DON VI trên sổ cái (không cắt chuỗi)."""
     s = str(val or "").strip().lower()
     if s.endswith(".0"):
         s = s[:-2]
     return s
+
+
+def _is_gdv_code(ma_val):
+    s = _norm_ma_dv(ma_val)
+    return s in GDV_CODES or s.endswith(".gdv")
+
+
+def _is_hub_code(ma_val):
+    s = _norm_ma_dv(ma_val)
+    if s in HUB_CODES:
+        return True
+    if s.startswith("990.") and not s.endswith(".gdv"):
+        parts = s.split(".")
+        if len(parts) == 2 and parts[1].isdigit():
+            return True
+    return False
 
 
 def _detect_base_code(raw_val):
@@ -201,10 +218,9 @@ def _detect_base_code(raw_val):
         return "990.6"
     if "nvc" in s:
         return "990.7"
-    first_tok = s.split(" - ")[0].strip()
-    if first_tok.endswith(".gdv"):
-        return first_tok[:-4]
-    return first_tok
+    if s.endswith(".gdv"):
+        return s[:-4]
+    return s
 
 
 def _infer_don_vi_ql(ma_dv, ten_dv=""):
@@ -404,7 +420,7 @@ def _parse_int_formatted(val_raw):
 
 
 def get_list_accounts_from_gl(path_gl):
-    """Lấy danh sách mã đơn vị / khách hàng có sẵn từ sổ cái gl_tienmo."""
+    """Lấy danh sách mã đơn vị / khách hàng có sẵn từ sổ cái gl_tienmo (giữ nguyên mã gốc)."""
     accounts = []
     if os.path.exists(path_gl):
         try:
@@ -414,7 +430,10 @@ def get_list_accounts_from_gl(path_gl):
                 ma_dv = ws.cell(row=r, column=1).value
                 ten_dv = ws.cell(row=r, column=2).value
                 if ma_dv is not None and str(ma_dv).strip() != "":
-                    accounts.append(f"{str(ma_dv).strip()} - {str(ten_dv).strip() if ten_dv else ''}")
+                    ma_clean = str(ma_dv).strip()
+                    if ma_clean.endswith(".0"):
+                        ma_clean = ma_clean[:-2]
+                    accounts.append(f"{ma_clean} - {str(ten_dv).strip() if ten_dv else ''}")
         except Exception:
             pass
     return accounts
@@ -492,8 +511,10 @@ def get_list_accounts_from_coso(path_coso):
             if col_kho:
                 for _, row in df_cs.iterrows():
                     m_kho = str(row[col_kho]).strip()
+                    if m_kho.endswith(".0"):
+                        m_kho = m_kho[:-2]
                     t_kho = str(row[col_ten]).strip() if col_ten and pd.notna(row[col_ten]) else ""
-                    if m_kho and m_kho.lower() != "nan":
+                    if m_kho and m_kho.lower() != "nan" and _norm_ma_dv(m_kho) != "990":
                         coso_accounts.append(f"{m_kho} - {t_kho}")
         except Exception:
             pass
@@ -554,23 +575,23 @@ def _filter_tx_report_by_role(df_tx, role_upper, canbo_info):
 
     if role_upper == "LĐ_HUB":
         base_code = _detect_base_code(canbo_info.get("coso") or canbo_info.get("donvi"))
-        if base_code in ["990.1", "990.3", "990.6", "990.7"]:
+        if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
             allowed = {base_code, f"{base_code}.gdv"}
-            return df_tx[df_tx[col_dv].astype(str).str.strip().str.lower().isin(allowed)].copy()
+            return df_tx[df_tx[col_dv].apply(_norm_ma_dv).isin(allowed)].copy()
         return df_tx.iloc[0:0].copy()
 
     if role_upper == "NV":
         base_code = _detect_base_code(canbo_info.get("donvi") or canbo_info.get("coso"))
-        if base_code in ["990.1", "990.3", "990.6", "990.7"]:
+        if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
             allowed = {base_code, f"{base_code}.gdv"}
-            return df_tx[df_tx[col_dv].astype(str).str.strip().str.lower().isin(allowed)].copy()
+            return df_tx[df_tx[col_dv].apply(_norm_ma_dv).isin(allowed)].copy()
         return df_tx.iloc[0:0].copy()
 
-    raw_dv = str(canbo_info.get("donvi") or canbo_info.get("coso") or "").strip().lower()
+    raw_dv = _norm_ma_dv(canbo_info.get("donvi") or canbo_info.get("coso"))
     if raw_dv:
         base_code = _detect_base_code(raw_dv)
         allowed = {raw_dv, base_code, f"{base_code}.gdv"} - {""}
-        return df_tx[df_tx[col_dv].astype(str).str.strip().str.lower().isin(allowed)].copy()
+        return df_tx[df_tx[col_dv].apply(_norm_ma_dv).isin(allowed)].copy()
     return df_tx.iloc[0:0].copy()
 
 
@@ -591,7 +612,7 @@ def _filter_gl_rows_by_role(rows_data, headers, role_upper, canbo_info):
 
     if role_upper == "LĐ_HUB":
         base_code = _detect_base_code(canbo_info.get("coso") or canbo_info.get("donvi"))
-        if base_code not in ["990.1", "990.3", "990.6", "990.7"]:
+        if base_code not in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
             return []
         if don_vi_ql_idx is not None:
             return [
@@ -601,31 +622,31 @@ def _filter_gl_rows_by_role(rows_data, headers, role_upper, canbo_info):
         allowed_codes = {base_code, f"{base_code}.gdv"}
         return [
             r for r in rows_data
-            if len(r) > 0 and str(r[0] or "").strip().lower() in allowed_codes
+            if len(r) > 0 and _norm_ma_dv(r[0]) in allowed_codes
         ]
 
     if role_upper == "NV":
         base_code = _detect_base_code(canbo_info.get("donvi") or canbo_info.get("coso"))
-        if base_code in ["990.1", "990.3", "990.6", "990.7"]:
+        if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
             target_gdv = f"{base_code}.gdv"
             return [
                 r for r in rows_data
-                if len(r) > 0 and str(r[0] or "").strip().lower() == target_gdv
+                if len(r) > 0 and _norm_ma_dv(r[0]) == target_gdv
             ]
         return []
 
     if role_upper == "LĐCN":
-        raw_dv = str(canbo_info.get("donvi") or canbo_info.get("coso") or "").strip().lower()
+        raw_dv = _norm_ma_dv(canbo_info.get("donvi") or canbo_info.get("coso"))
         base_code = _detect_base_code(raw_dv)
         allowed = {raw_dv, base_code} - {""}
         return [
             r for r in rows_data
-            if len(r) > 0 and str(r[0] or "").strip().lower() in allowed
+            if len(r) > 0 and _norm_ma_dv(r[0]) in allowed
         ]
 
-    raw_dv = str(canbo_info.get("donvi") or canbo_info.get("coso") or "").strip().lower()
+    raw_dv = _norm_ma_dv(canbo_info.get("donvi") or canbo_info.get("coso"))
     if raw_dv:
-        return [r for r in rows_data if len(r) > 0 and str(r[0] or "").strip().lower() == raw_dv]
+        return [r for r in rows_data if len(r) > 0 and _norm_ma_dv(r[0]) == raw_dv]
     return []
 
 
@@ -677,7 +698,7 @@ def _extract_row_ccmg(row_series):
 def _get_outflow_dv_targets_8_cases(thu_chi_val, loai_nv_val, don_vi_xl_val, ma_kh_val):
     """
     Trả về danh sách các mã MA DON VI (thuộc khối DON VI) cần kiểm tra tồn >= số lượng yêu cầu
-    theo đúng 8 trường hợp:
+    theo đúng 8 trường hợp (không bao giờ coi 990 là DON VI XL):
       - TH1 (THU + Chi nhánh): không kiểm tra chi
       - TH2 (THU + NHNN): không kiểm tra chi
       - TH3 (CHI + Nội bộ): kiểm tra dòng MA DON VI == DON VI XL (DON VI >=)
@@ -694,24 +715,24 @@ def _get_outflow_dv_targets_8_cases(thu_chi_val, loai_nv_val, don_vi_xl_val, ma_
 
     targets = []
     if tc == "CHI" and lnv == "Nội bộ":
-        if dvxl:
+        if dvxl and dvxl != "990":
             targets.append((dvxl, "DON VI XL"))
     elif tc == "CHI" and lnv == "Chi nhánh":
-        if dvxl:
+        if dvxl and dvxl != "990":
             targets.append((dvxl, "DON VI XL"))
         if makh:
             targets.append((makh, "MA KH CCCD"))
     elif tc == "CHI" and lnv in ["Cá Nhân", "NG"]:
-        if dvxl:
+        if dvxl and dvxl != "990":
             targets.append((dvxl, "DON VI XL"))
     elif tc == "CHI" and lnv == "Tạm ứng":
-        if dvxl:
+        if dvxl and dvxl != "990":
             targets.append((dvxl, "DON VI XL"))
     elif tc == "THU" and lnv == "Hoàn ứng":
         if makh:
             targets.append((makh, "MA KH CCCD"))
     elif tc == "CHI" and lnv == "Điều chuyển CN":
-        if dvxl:
+        if dvxl and dvxl != "990":
             targets.append((dvxl, "DON VI XL"))
         if makh:
             targets.append((makh, "MA KH CCCD"))
@@ -763,6 +784,9 @@ def validate_chi_kha_dung(path_gl, thu_chi_val, loai_nv_val, don_vi_xl_val, ma_k
     lnv = str(loai_nv_val or "").strip()
     dvxl = str(don_vi_xl_val or "").strip()
     makh = str(ma_kh_val or "").strip()
+
+    if _norm_ma_dv(dvxl) == "990":
+        return False, "❌ Không hợp lệ: '990' là kho tổng (tổng hợp 1-7), không thể là DON VI XL."
 
     if tc == "THU" and lnv in ["Chi nhánh", "NHNN"]:
         return True, ""
@@ -820,7 +844,8 @@ def validate_chi_kha_dung(path_gl, thu_chi_val, loai_nv_val, don_vi_xl_val, ma_k
 def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_seq=None, sheet_id_gl=None):
     """
     Hạch toán vào sổ cái gl_tienmo theo đúng 8 trường hợp trên CÁC DÒNG CÓ SẴN
-    (không bao giờ sinh dòng mới trên sổ cái) và đồng bộ lên Google Sheets.
+    (không bao giờ sinh dòng mới trên sổ cái; giữ nguyên giá trị gốc DON VI XL và MA KH CCCD;
+    không bao giờ coi 990 là DON VI XL) và đồng bộ lên Google Sheets.
     """
     if not os.path.exists(path_gl):
         return False, "File Sổ cái gl_tienmo không tồn tại!"
@@ -842,6 +867,9 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
     don_vi_xl = str(row_item.get("DON VI XL", "")).strip()
     ma_kh = str(row_item.get("MA KH CCCD", "")).strip()
 
+    if _norm_ma_dv(don_vi_xl) == "990":
+        return False, "❌ Lỗi: '990' là kho tổng hợp (1-7), không bao giờ là DON VI XL."
+
     ok_check, msg_check = validate_chi_kha_dung(
         path_gl,
         thu_chi_val=thu_chi,
@@ -861,7 +889,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
     idx_990 = _get_row_index_by_ma_dv(ws, "990")
     idx_dvxl = _get_row_index_by_ma_dv(ws, don_vi_xl)
     idx_makh = _get_row_index_by_ma_dv(ws, ma_kh)
-    dvxl_norm = _norm_ma_dv(don_vi_xl)
 
     def apply_delta_block_wb(target_row, is_tang, delta_dict, kho_block_map, sum_col_idx):
         if target_row is None:
@@ -898,48 +925,56 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             cell_sum.number_format = "#,##0"
 
     if thu_chi == "THU" and loai_nv == "Chi nhánh":
-        if idx_makh is None:
-            return False, f"Lỗi: Mã chi nhánh '{ma_kh}' không có sẵn trên Sổ cái gl_tienmo!"
+        # TH1: DON VI XL tăng TRONG KHO; 990 tăng TRONG KHO; MA KH CCCD (nếu có dòng GL) tăng DON VI
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
-        apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "THU" and loai_nv == "NHNN":
+        # TH2: DON VI XL tăng TRONG KHO và DON VI; 990 tăng TRONG KHO và DON VI
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_990, True, ccmg_data, dv_map, 40)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Nội bộ":
+        # TH3: DON VI XL giảm TRONG KHO và DON VI; MA KH CCCD (nếu có dòng GL) tăng TRONG KHO và DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        if idx_makh is None:
-            return False, f"Lỗi: Đơn vị nhận nội bộ '{ma_kh}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
-        apply_delta_block_wb(idx_makh, True, ccmg_data, tk_map, 21)
-        apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, True, ccmg_data, tk_map, 21)
+            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Chi nhánh":
+        # TH4: DON VI XL giảm TRONG KHO; MA KH CCCD (nếu có dòng GL) giảm DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        if idx_makh is None:
-            return False, f"Lỗi: Mã chi nhánh '{ma_kh}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
-        apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv in ["Cá Nhân", "NG"]:
+        # TH5:
+        # - Nếu DON VI XL là mã GDV (*.GDV): chỉ giảm DON VI của dòng GDV đó
+        # - Nếu DON VI XL là mã kho/hub (như 990.1, ...): giảm cả TRONG KHO và DON VI của DON VI XL,
+        #   đồng thời giảm cả TRONG KHO và DON VI của kho tổng 990
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        if dvxl_norm in GDV_CODES:
+        if _is_gdv_code(don_vi_xl):
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
-        elif dvxl_norm in HUB_CODES:
+        elif _is_hub_code(don_vi_xl):
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
+            apply_delta_block_wb(idx_990, False, ccmg_data, tk_map, 21)
+            apply_delta_block_wb(idx_990, False, ccmg_data, dv_map, 40)
         else:
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Tạm ứng":
+        # TH6: DON VI XL giảm TRONG KHO và DON VI; MA KH CCCD (nếu có dòng GL) tăng DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
@@ -948,6 +983,7 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "THU" and loai_nv == "Hoàn ứng":
+        # TH7: MA KH CCCD (nếu có dòng GL) giảm DON VI; DON VI XL tăng TRONG KHO và DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         if idx_makh is not None:
@@ -956,12 +992,12 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Điều chuyển CN":
+        # TH8: DON VI XL giảm DON VI; MA KH CCCD (nếu có dòng GL) tăng DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        if idx_makh is None:
-            return False, f"Lỗi: Mã chi nhánh nhận điều chuyển '{ma_kh}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
-        apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     else:
         return False, f"Chưa hỗ trợ cặp nghiệp vụ THU CHI='{thu_chi}' và LOAI NV='{loai_nv}'."
@@ -1111,7 +1147,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
     canbo_info = get_canbo_info(param_dir, current_user)
     assigned_coso_ld_hub = canbo_info.get("coso", "") if is_ld_hub else ""
 
-    coso_options = ["CS1 - Cơ sở 1", "CS2 - Cơ sở 2", "990 - Kho Tổng"]
+    coso_options = ["990.1 - Cơ sở 1", "990.3 - Cơ sở 2", "990.5 - CS HP", "990.6 - CS HĐ", "990.7 - Hub NVC"]
     if os.path.exists(path_coso):
         try:
             df_cs = pd.read_excel(path_coso)
@@ -1122,11 +1158,18 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                 None,
             )
             if col_kho:
-                coso_options = []
+                loaded_opts = []
                 for _, row in df_cs.iterrows():
                     m_kho = str(row[col_kho]).strip()
+                    if m_kho.endswith(".0"):
+                        m_kho = m_kho[:-2]
+                    if _norm_ma_dv(m_kho) == "990":
+                        continue
                     t_kho = str(row[col_ten]).strip() if col_ten and pd.notna(row[col_ten]) else ""
-                    coso_options.append(f"{m_kho} - {t_kho}")
+                    if m_kho and m_kho.lower() != "nan":
+                        loaded_opts.append(f"{m_kho} - {t_kho}" if t_kho else m_kho)
+                if loaded_opts:
+                    coso_options = loaded_opts
         except Exception:
             pass
 
@@ -1455,7 +1498,8 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     except Exception:
                         df_ds_existing = pd.DataFrame()
 
-                    effective_ma_kh = ma_kh.strip() if ma_kh.strip() else don_vi_xl
+                    raw_ma_kh = str(ma_kh).strip()
+                    effective_ma_kh = raw_ma_kh if raw_ma_kh else str(don_vi_xl).strip()
 
                     ok_chi, err_chi = validate_chi_kha_dung(
                         path_gl,
@@ -1468,11 +1512,15 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         exclude_seq=None,
                     )
 
-                    if not ma_kh.strip():
+                    if _norm_ma_dv(don_vi_xl) == "990":
+                        st.session_state["persistent_msg"] = "❌ '990' là kho tổng (1-7), không bao giờ là DON VI XL!"
+                        st.session_state["persistent_type"] = "error"
+                        st.rerun()
+                    elif not raw_ma_kh and loai_nv not in ["NHNN"]:
                         st.session_state["persistent_msg"] = "❌ Mã CCCD / Mã KH / Mã Đơn Vị nhận không được để trống!"
                         st.session_state["persistent_type"] = "error"
                         st.rerun()
-                    elif not ten_kh.strip():
+                    elif not ten_kh.strip() and loai_nv not in ["NHNN"]:
                         st.session_state["persistent_msg"] = "❌ Tên khách hàng / Đơn vị nhận không được để trống!"
                         st.session_state["persistent_type"] = "error"
                         st.rerun()
@@ -1490,7 +1538,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         st.rerun()
                     else:
                         try:
-                            if loai_nv in ["Cá Nhân", "NG"] and ma_kh.strip():
+                            if loai_nv in ["Cá Nhân", "NG"] and raw_ma_kh:
                                 if os.path.exists(path_kh):
                                     df_kh_file = pd.read_excel(path_kh)
                                     df_kh_file.columns = [str(c).strip().upper() for c in df_kh_file.columns]
@@ -1501,14 +1549,13 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                     if col not in df_kh_file.columns:
                                         df_kh_file[col] = ""
 
-                                m_cccd_str = str(ma_kh).strip()
-                                exist_mask = df_kh_file["MA CCCD"].astype(str).str.strip() == m_cccd_str
+                                exist_mask = df_kh_file["MA CCCD"].astype(str).str.strip() == raw_ma_kh
 
                                 if not exist_mask.any():
                                     new_kh_row = pd.DataFrame(
                                         [
                                             {
-                                                "MA CCCD": m_cccd_str,
+                                                "MA CCCD": raw_ma_kh,
                                                 "TEN KH": ten_kh.strip().upper(),
                                                 "DIACHI KH": diachi_kh.strip(),
                                             }
@@ -1562,7 +1609,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                 "TEN KH": ten_kh.strip().upper(),
                                 "DIA CHI": diachi_kh.strip(),
                                 "DIA CHI KH": diachi_kh.strip(),
-                                "DON VI XL": don_vi_xl,
+                                "DON VI XL": str(don_vi_xl).strip(),
                                 "LOAI NV": loai_nv,
                                 "SO SEQ": float(next_seq),
                                 "NGAY HIEU LUC": ngay_hieu_luc.strftime("%Y-%m-%d"),
@@ -1669,10 +1716,10 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         df_cho_filtered = pd.DataFrame(columns=df_cho.columns)
                     else:
                         base_c = _detect_base_code(assigned_coso_ld_hub)
-                        allowed_codes = [base_c, f"{base_c}.gdv"] if base_c else []
+                        allowed_codes = {base_c, f"{base_c}.gdv"} if base_c else set()
 
                         def match_mapped_hub(val):
-                            v_str = str(val).strip().lower()
+                            v_str = _norm_ma_dv(val)
                             if v_str in ["990.1", "990.1.gdv"] and base_c != "990.1":
                                 return False
                             return v_str in allowed_codes
@@ -1719,7 +1766,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
 
                     st.markdown(f"##### 📋 Danh sách chờ duyệt ({len(df_cho_view_src)} giao dịch):")
 
-                    cols_to_show_app = ["SO SEQ", "TEN KH", "LOAI NV", "THU CHI", "DON VI XL", "TRANG THAI"]
+                    cols_to_show_app = ["SO SEQ", "TEN KH", "LOAI NV", "THU CHI", "DON VI XL", "MA KH CCCD", "TRANG THAI"]
                     for mg in DENOMINATIONS:
                         if mg in df_cho_view_src.columns:
                             cols_to_show_app.append(mg)
@@ -2003,7 +2050,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                 else:
                     st.markdown("##### ✏️ Quản Lý Xử Lý Hạch Toán Kho:")
 
-                    cols_to_show_base = ["SO SEQ", "TEN KH", "LOAI NV", "THU CHI", "DON VI XL", "TRANG THAI"]
+                    cols_to_show_base = ["SO SEQ", "TEN KH", "LOAI NV", "THU CHI", "DON VI XL", "MA KH CCCD", "TRANG THAI"]
                     for mg in DENOMINATIONS:
                         if mg in df_editable_list.columns:
                             cols_to_show_base.append(mg)
