@@ -141,11 +141,6 @@ def save_uploaded_stream(uploaded_file, dest_path):
 
 
 def get_data_file_path_with_source(filename, active_data_dir):
-    """
-    Trả về: (full_path, source_label)
-    - Nếu chọn 'Kéo lên từ máy' và file tồn tại trong active_data_dir -> dùng file kéo lên ('Kéo từ máy').
-    - Nếu file chưa kéo lên (hoặc chọn 'Thư mục HUB') -> tự động lấy từ thư mục HUB ('Thư mục HUB').
-    """
     session_dir = get_session_upload_dir()
     uploaded_path = os.path.join(session_dir, filename)
     hub_path = os.path.join(SHARED_DATA_DIR, filename)
@@ -161,18 +156,11 @@ def get_data_file_path_with_source(filename, active_data_dir):
 
 
 def get_data_file_path(filename, active_data_dir):
-    """Lấy đường dẫn file thực tế (ưu tiên file kéo lên nếu có, chưa kéo lên thì lấy ở HUB)."""
     fpath, _ = get_data_file_path_with_source(filename, active_data_dir)
     return fpath
 
 
 def build_effective_data_dir(required_files, active_data_dir):
-    """
-    Tạo thư mục phiên hiệu lực chứa đúng các file cần thiết cho báo cáo:
-    - File đã kéo lên trong phiên hiện tại: copy sang thư mục phiên hiệu lực.
-    - File chưa kéo lên: tự động copy từ thư mục HUB (SHARED_DATA_DIR) để các module
-      đọc cùng một thư mục mà không thiếu file nào.
-    """
     if active_data_dir == SHARED_DATA_DIR or not required_files:
         return SHARED_DATA_DIR
 
@@ -201,12 +189,6 @@ def build_effective_data_dir(required_files, active_data_dir):
 
 
 def render_data_source_selector(required_files, report_label=""):
-    """
-    Chỉ hiển thị đúng các file cần cho chức năng hiện tại.
-    Hỗ trợ:
-    1. Lấy toàn bộ từ thư mục HUB.
-    2. Kéo lên từ máy (file nào chưa kéo lên tự động lấy từ thư mục HUB).
-    """
     if "data_source_mode" not in st.session_state:
         st.session_state.data_source_mode = "Thư mục HUB"
 
@@ -285,7 +267,6 @@ def render_data_source_selector(required_files, report_label=""):
 
 
 def render_source_file_diagnostics(file_paths_dict):
-    """Hiển thị thông tin đường dẫn, nguồn, dung lượng và thời gian cập nhật thực tế của các file nguồn."""
     for label, fpath in file_paths_dict.items():
         if os.path.exists(fpath):
             sz_mb = os.path.getsize(fpath) / (1024 * 1024)
@@ -296,10 +277,6 @@ def render_source_file_diagnostics(file_paths_dict):
 
 
 def format_thousands_table(df_in, round_unit=True):
-    """
-    Làm tròn số đến hàng đơn vị (mặc định) và định dạng dấu phẩy (,) ngăn cách hàng nghìn
-    cho các cột chứa dữ liệu số trên bảng hiển thị web.
-    """
     if df_in is None or df_in.empty:
         return pd.DataFrame()
     df_fmt = df_in.copy()
@@ -327,8 +304,10 @@ def hash_password(password):
 def check_login_system(base_dir):
     param_dir = os.path.join(base_dir, "parameters")
     path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
+    path_recovery = os.path.join(param_dir, "admin_recovery.key")
     os.makedirs(param_dir, exist_ok=True)
 
+    # Khởi tạo file danh sách cán bộ mẫu nếu chưa có
     if not os.path.exists(path_canbo):
         try:
             df_init_cb = pd.DataFrame([
@@ -340,6 +319,14 @@ def check_login_system(base_dir):
             df_init_cb['MatKhau'] = df_init_cb['MatKhau'].astype(str)
             df_init_cb['TrangThai'] = df_init_cb['TrangThai'].astype(bool)
             df_init_cb.to_excel(path_canbo, index=False)
+        except Exception:
+            pass
+
+    # Khởi tạo file Mã khôi phục Admin mặc định (ADMIN@460) nếu chưa có
+    if not os.path.exists(path_recovery):
+        try:
+            with open(path_recovery, "w", encoding="utf-8") as f_rec:
+                f_rec.write(hash_password("ADMIN@460"))
         except Exception:
             pass
 
@@ -362,58 +349,113 @@ def check_login_system(base_dir):
         )
         st.markdown("### 🔐 ĐĂNG NHẬP HỆ THỐNG TRUNG TÂM TIẾP QUỸ & NHNN")
 
-        with st.form("login_form_main"):
-            username = st.text_input("Mã cán bộ (MaNV) hoặc tài khoản Admin")
-            password = st.text_input("Mật khẩu", type="password")
-            submit_login = st.form_submit_button("Đăng nhập", type="primary")
+        tab_login, tab_reset_admin = st.tabs(["🚪 Đăng nhập hệ thống", "🔑 Cấp lại mật khẩu Admin"])
 
-            if submit_login:
-                try:
-                    df_cb = pd.read_excel(path_canbo, dtype={'MaNV': str, 'MatKhau': str})
-                    df_cb['MaNV'] = df_cb['MaNV'].str.strip()
-                    df_cb['MatKhau'] = df_cb['MatKhau'].str.strip()
+        with tab_login:
+            with st.form("login_form_main"):
+                username = st.text_input("Mã cán bộ (MaNV) hoặc tài khoản Admin")
+                password = st.text_input("Mật khẩu", type="password")
+                submit_login = st.form_submit_button("Đăng nhập", type="primary", use_container_width=True)
 
-                    user_row = df_cb[df_cb['MaNV'] == username.strip()]
+                if submit_login:
+                    try:
+                        df_cb = pd.read_excel(path_canbo, dtype={'MaNV': str, 'MatKhau': str})
+                        df_cb['MaNV'] = df_cb['MaNV'].str.strip()
+                        df_cb['MatKhau'] = df_cb['MatKhau'].str.strip()
 
-                    if not user_row.empty:
-                        db_pass = str(user_row.iloc[0]['MatKhau']).strip()
-                        raw_trang_thai = user_row.iloc[0]['TrangThai']
+                        user_row = df_cb[df_cb['MaNV'] == username.strip()]
 
-                        if isinstance(raw_trang_thai, str):
-                            is_first_login = raw_trang_thai.strip().lower() in ['true', '1', 'yes', 't']
-                        else:
-                            is_first_login = bool(raw_trang_thai) if pd.notnull(raw_trang_thai) else False
+                        if not user_row.empty:
+                            db_pass = str(user_row.iloc[0]['MatKhau']).strip()
+                            raw_trang_thai = user_row.iloc[0]['TrangThai']
 
-                        input_pass_clean = password.strip()
-                        input_hashed = hash_password(input_pass_clean)
-
-                        if db_pass == input_hashed or db_pass == input_pass_clean:
-                            col_ten = next((c for c in df_cb.columns if 'ten' in str(c).lower() or 'tên' in str(c).lower()), None)
-                            col_quyen = next((c for c in df_cb.columns if 'quyen' in str(c).lower() or 'nhom' in str(c).lower()), None)
-
-                            ten_nv = str(user_row.iloc[0][col_ten]).strip() if (col_ten and pd.notnull(user_row.iloc[0][col_ten])) else username.strip()
-                            nhom_quyen = str(user_row.iloc[0][col_quyen]).strip().upper() if (col_quyen and pd.notnull(user_row.iloc[0][col_quyen])) else "NV"
-
-                            if username.strip().lower() == "admin":
-                                nhom_quyen = "ADMIN"
-
-                            st.session_state.current_manv = username.strip()
-                            st.session_state.current_user = ten_nv
-                            st.session_state.current_role = nhom_quyen
-                            st.session_state.logged_in = True
-
-                            if nhom_quyen == "ADMIN":
-                                st.session_state.force_change_pass = False
+                            if isinstance(raw_trang_thai, str):
+                                is_first_login = raw_trang_thai.strip().lower() in ['true', '1', 'yes', 't']
                             else:
-                                st.session_state.force_change_pass = bool(is_first_login)
+                                is_first_login = bool(raw_trang_thai) if pd.notnull(raw_trang_thai) else False
 
-                            st.rerun()
+                            input_pass_clean = password.strip()
+                            input_hashed = hash_password(input_pass_clean)
+
+                            if db_pass == input_hashed or db_pass == input_pass_clean:
+                                col_ten = next((c for c in df_cb.columns if 'ten' in str(c).lower() or 'tên' in str(c).lower()), None)
+                                col_quyen = next((c for c in df_cb.columns if 'quyen' in str(c).lower() or 'nhom' in str(c).lower()), None)
+
+                                ten_nv = str(user_row.iloc[0][col_ten]).strip() if (col_ten and pd.notnull(user_row.iloc[0][col_ten])) else username.strip()
+                                nhom_quyen = str(user_row.iloc[0][col_quyen]).strip().upper() if (col_quyen and pd.notnull(user_row.iloc[0][col_quyen])) else "NV"
+
+                                if username.strip().lower() == "admin":
+                                    nhom_quyen = "ADMIN"
+
+                                st.session_state.current_manv = username.strip()
+                                st.session_state.current_user = ten_nv
+                                st.session_state.current_role = nhom_quyen
+                                st.session_state.logged_in = True
+
+                                if nhom_quyen == "ADMIN":
+                                    st.session_state.force_change_pass = False
+                                else:
+                                    st.session_state.force_change_pass = bool(is_first_login)
+
+                                st.rerun()
+                            else:
+                                st.error("❌ Mật khẩu không chính xác!")
                         else:
-                            st.error("❌ Mật khẩu không chính xác!")
+                            st.error("❌ Không tìm thấy mã cán bộ trong hệ thống!")
+                    except Exception as e:
+                        st.error(f"❌ Lỗi đọc file danh sách cán bộ: {e}")
+
+        with tab_reset_admin:
+            st.info("ℹ️ Dùng **Mã khôi phục hệ thống (Master Recovery Key)** để cấp lại mật khẩu cho tài khoản `admin` khi bị quên (Mặc định ban đầu: `ADMIN@460`).")
+            with st.form("recover_admin_form"):
+                admin_id_input = st.text_input("Tài khoản Admin cần khôi phục", value="admin")
+                recovery_key_input = st.text_input("Nhập Mã khôi phục hệ thống (Recovery Key)", type="password")
+                new_admin_pass = st.text_input("Mật khẩu Admin mới", type="password")
+                confirm_admin_pass = st.text_input("Xác nhận mật khẩu Admin mới", type="password")
+                submit_recover = st.form_submit_button("🔄 Cấp lại mật khẩu Admin", type="primary", use_container_width=True)
+
+                if submit_recover:
+                    if not recovery_key_input.strip() or not new_admin_pass.strip():
+                        st.warning("⚠️ Vui lòng nhập đầy đủ Mã khôi phục và Mật khẩu mới!")
+                    elif new_admin_pass.strip() != confirm_admin_pass.strip():
+                        st.warning("⚠️ Mật khẩu xác nhận không khớp!")
                     else:
-                        st.error("❌ Không tìm thấy mã cán bộ trong hệ thống!")
-                except Exception as e:
-                    st.error(f"❌ Lỗi đọc file danh sách cán bộ: {e}")
+                        try:
+                            with open(path_recovery, "r", encoding="utf-8") as f_rec:
+                                saved_key_hash = f_rec.read().strip()
+
+                            if hash_password(recovery_key_input.strip()) != saved_key_hash:
+                                st.error("❌ Mã khôi phục hệ thống không chính xác!")
+                            else:
+                                df_cb = pd.read_excel(path_canbo, dtype={'MaNV': str, 'MatKhau': str})
+                                df_cb['MaNV'] = df_cb['MaNV'].str.strip()
+                                idx_admin = df_cb[df_cb['MaNV'].str.lower() == admin_id_input.strip().lower()].index
+
+                                if not idx_admin.empty:
+                                    df_cb.loc[idx_admin, 'MatKhau'] = str(hash_password(new_admin_pass.strip()))
+                                    if 'TrangThai' in df_cb.columns:
+                                        df_cb['TrangThai'] = df_cb['TrangThai'].astype(bool)
+                                        df_cb.loc[idx_admin, 'TrangThai'] = False
+                                    df_cb.to_excel(path_canbo, index=False)
+
+                                    log_path = os.path.join(param_dir, "Audit_Reset_Log.xlsx")
+                                    new_log = pd.DataFrame([{
+                                        "ThoiGian": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                        "NguoiThucHien": "RECOVERY_KEY",
+                                        "TaiKhoanDuocReset": admin_id_input.strip(),
+                                        "GhiChu": "Khôi phục mật khẩu Admin qua Master Recovery Key"
+                                    }])
+                                    if os.path.exists(log_path):
+                                        df_old_log = pd.read_excel(log_path)
+                                        new_log = pd.concat([df_old_log, new_log], ignore_index=True)
+                                    new_log.to_excel(log_path, index=False)
+
+                                    st.success("🎉 Cấp lại mật khẩu Admin thành công! Mời bạn chuyển sang tab **Đăng nhập hệ thống**.")
+                                else:
+                                    st.error(f"❌ Không tìm thấy tài khoản `{admin_id_input}` trong `Thamso_canbo.xlsx`!")
+                        except Exception as e:
+                            st.error(f"❌ Lỗi khi khôi phục mật khẩu Admin: {e}")
+
         return False
 
     if st.session_state.force_change_pass:
@@ -522,15 +564,19 @@ list_options = [
     "Nhập Đăng Ký Nộp Lĩnh",
     "Quản Lý Lỗi / Vi Phạm",
     "Báo Cáo SLA Kho Quỹ",
-    "Báo Cáo KPI Cán Bộ"
+    "Báo Cáo KPI Cán Bộ",
 ]
 
-if str(st.session_state.current_role).strip().upper() == "ADMIN":
-    list_options.append("Quản Trị Hệ Thống (Reset Mật Khẩu NV)")
+# Kiểm tra linh hoạt quyền Admin để hiển thị mục Quản trị & Cấp lại mật khẩu trên Sidebar
+curr_role = str(st.session_state.get("current_role", "")).strip().upper()
+curr_manv = str(st.session_state.get("current_manv", "")).strip().lower()
+
+if curr_role in ["ADMIN", "QUẢN TRỊ", "QUAN TRI"] or "ADMIN" in curr_role or curr_manv == "admin":
+    list_options.append("🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)")
 
 report_type = st.sidebar.selectbox("Chọn loại báo cáo / chức năng cần thực hiện:", tuple(list_options))
 
-if report_type != "💵 Giao Dịch Tiền Mới":
+if report_type not in ["💵 Giao Dịch Tiền Mới", "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)"]:
     st.sidebar.markdown("---")
     st.sidebar.subheader("📅 Thiết lập khoảng thời gian")
     start_prev = st.sidebar.date_input("Từ ngày (Kỳ trước)", value=default_kp_start)
@@ -764,10 +810,14 @@ elif report_type == "Báo Cáo KPI Cán Bộ":
         except TypeError:
             kpi_module.show_kpi_report_page()
 
-elif report_type == "Quản Trị Hệ Thống (Reset Mật Khẩu NV)":
-    st.subheader("🛠️ QUẢN TRỊ HỆ THỐNG - QUẢN LÝ TÀI KHOẢN & RESET MẬT KHẨU")
+elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
+    st.subheader("🛠️ QUẢN TRỊ HỆ THỐNG - QUẢN LÝ TÀI KHOẢN & CẤP LẠI MẬT KHẨU")
 
-    path_canbo = os.path.join(BASE_DIR, "parameters", "Thamso_canbo.xlsx")
+    param_dir = os.path.join(BASE_DIR, "parameters")
+    path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
+    path_recovery = os.path.join(param_dir, "admin_recovery.key")
+    log_path = os.path.join(param_dir, "Audit_Reset_Log.xlsx")
+
     if os.path.exists(path_canbo):
         try:
             df_cb = pd.read_excel(path_canbo, dtype={'MaNV': str})
@@ -775,27 +825,88 @@ elif report_type == "Quản Trị Hệ Thống (Reset Mật Khẩu NV)":
             st.dataframe(df_cb[['MaNV', 'TenNV', 'NhomQuyen', 'CoSo', 'TrangThai']], use_container_width=True)
 
             st.markdown("---")
-            st.markdown("#### 🔄 Cấp lại / Reset Mật khẩu cho nhân viên")
-            with st.form("admin_reset_form"):
-                list_ma_nv = df_cb['MaNV'].tolist()
-                selected_nv = st.selectbox("Chọn Mã Cán Bộ cần reset mật khẩu:", list_ma_nv)
-                new_default_pass = st.text_input("Mật khẩu mới (hoặc mật khẩu mặc định):", value="00")
+            col_admin1, col_admin2 = st.columns(2)
 
-                submit_reset = st.form_submit_button("Xác nhận Reset Mật Khẩu", type="primary")
-                if submit_reset:
-                    if 'TrangThai' in df_cb.columns:
-                        df_cb['TrangThai'] = df_cb['TrangThai'].astype(bool)
-                    else:
-                        df_cb['TrangThai'] = False
+            # Cột 1: Cấp lại mật khẩu cho nhân viên / KSV
+            with col_admin1:
+                st.markdown("#### 🔄 Cấp lại mật khẩu Nhân viên / KSV")
+                with st.form("admin_reset_nv_form"):
+                    list_ma_nv = [m for m in df_cb['MaNV'].tolist() if str(m).strip().lower() != 'admin']
+                    selected_nv = st.selectbox("Chọn Mã Cán Bộ cần reset mật khẩu:", list_ma_nv)
+                    new_default_pass = st.text_input("Mật khẩu cấp lại (mặc định):", value="00")
+                    ly_do_nv = st.text_input("Lý do cấp lại:", value="Quên mật khẩu / Cấp lại theo yêu cầu")
 
-                    idx = df_cb[df_cb['MaNV'].str.strip() == str(selected_nv).strip()].index
-                    if not idx.empty:
-                        df_cb.loc[idx, 'MatKhau'] = str(hash_password(new_default_pass.strip()))
-                        df_cb.loc[idx, 'TrangThai'] = True
-                        df_cb.to_excel(path_canbo, index=False)
-                        st.success(f"🎉 Đã reset mật khẩu thành công cho Mã cán bộ: **{selected_nv}** với mật khẩu mới: `{new_default_pass}`! (Nhân viên sẽ bắt buộc phải đổi mật khẩu khi đăng nhập).")
+                    submit_reset = st.form_submit_button("Xác nhận Reset Mật Khẩu NV", type="primary", use_container_width=True)
+                    if submit_reset:
+                        if 'TrangThai' in df_cb.columns:
+                            df_cb['TrangThai'] = df_cb['TrangThai'].astype(bool)
+                        else:
+                            df_cb['TrangThai'] = False
+
+                        idx = df_cb[df_cb['MaNV'].str.strip() == str(selected_nv).strip()].index
+                        if not idx.empty:
+                            df_cb.loc[idx, 'MatKhau'] = str(hash_password(new_default_pass.strip()))
+                            df_cb.loc[idx, 'TrangThai'] = True
+                            df_cb.to_excel(path_canbo, index=False)
+
+                            new_log = pd.DataFrame([{
+                                "ThoiGian": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "NguoiThucHien": st.session_state.get('current_manv', 'admin'),
+                                "TaiKhoanDuocReset": str(selected_nv).strip(),
+                                "GhiChu": ly_do_nv
+                            }])
+                            if os.path.exists(log_path):
+                                new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
+                            new_log.to_excel(log_path, index=False)
+
+                            st.success(f"🎉 Đã reset mật khẩu cho **{selected_nv}** thành `{new_default_pass}` (bắt buộc đổi khi đăng nhập lại).")
+                            st.rerun()
+
+            # Cột 2: Đổi mật khẩu Admin & Cập nhật Mã khôi phục hệ thống
+            with col_admin2:
+                st.markdown("#### 🔐 Đổi mật khẩu Admin & Mã khôi phục")
+                with st.form("admin_self_reset_form"):
+                    admin_new_pw = st.text_input("Mật khẩu mới của tài khoản Admin:", type="password")
+                    admin_confirm_pw = st.text_input("Xác nhận mật khẩu mới của Admin:", type="password")
+                    new_rec_key = st.text_input("Đổi Mã khôi phục dự phòng (Để trống nếu giữ nguyên):", type="password")
+
+                    submit_admin_pw = st.form_submit_button("Cập nhật bảo mật Admin", type="primary", use_container_width=True)
+                    if submit_admin_pw:
+                        if admin_new_pw.strip() == "":
+                            st.warning("⚠️ Mật khẩu Admin mới không được để trống!")
+                        elif admin_new_pw.strip() != admin_confirm_pw.strip():
+                            st.warning("⚠️ Mật khẩu xác nhận không khớp!")
+                        else:
+                            idx_adm = df_cb[df_cb['MaNV'].str.strip().str.lower() == 'admin'].index
+                            if not idx_adm.empty:
+                                df_cb.loc[idx_adm, 'MatKhau'] = str(hash_password(admin_new_pw.strip()))
+                                df_cb.to_excel(path_canbo, index=False)
+
+                            if new_rec_key.strip() != "":
+                                with open(path_recovery, "w", encoding="utf-8") as f_rec:
+                                    f_rec.write(hash_password(new_rec_key.strip()))
+
+                            new_log = pd.DataFrame([{
+                                "ThoiGian": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "NguoiThucHien": st.session_state.get('current_manv', 'admin'),
+                                "TaiKhoanDuocReset": "admin",
+                                "GhiChu": "Admin tự cập nhật mật khẩu / mã khôi phục"
+                            }])
+                            if os.path.exists(log_path):
+                                new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
+                            new_log.to_excel(log_path, index=False)
+
+                            st.success("🎉 Đã cập nhật mật khẩu Admin thành công!")
+
+            # Hiển thị lịch sử cấp lại mật khẩu (Audit Log)
+            if os.path.exists(log_path):
+                st.markdown("---")
+                st.markdown("#### 📜 Nhật ký lịch sử cấp lại / đổi mật khẩu")
+                df_logs = pd.read_excel(log_path)
+                st.dataframe(df_logs.iloc[::-1], use_container_width=True)
+
         except Exception as e:
-            st.error(f"❌ Lỗi đọc file danh sách cán bộ: {e}")
+            st.error(f"❌ Lỗi xử lý dữ liệu quản trị: {e}")
     else:
         st.warning("⚠️ Không tìm thấy file `Thamso_canbo.xlsx` trong thư mục `parameters`.")
 
