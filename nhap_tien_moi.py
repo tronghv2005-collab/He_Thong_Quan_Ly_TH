@@ -39,8 +39,9 @@ def _get_writable_dir(preferred_dir, fallback_name):
     return tempfile.gettempdir()
 
 
+@st.cache_resource
 def _get_gspread_client():
-    """Khởi tạo gspread client từ st.secrets['gcp_service_account']."""
+    """Khởi tạo và cache gspread client từ st.secrets['gcp_service_account']."""
     if "gcp_service_account" not in st.secrets:
         raise RuntimeError("Thiếu cấu hình [gcp_service_account] trong Streamlit Secrets.")
     creds_dict = dict(st.secrets["gcp_service_account"])
@@ -63,9 +64,21 @@ def _resolve_sheet_id(secret_key, fallback_id=""):
     return str(fallback_id or "").strip()
 
 
-def _worksheet_to_df(ws):
-    """Đọc toàn bộ dữ liệu worksheet sang DataFrame chuẩn hóa tên cột."""
-    values = ws.get_all_values()
+@st.cache_data(ttl=60, show_spinner=False)
+def _fetch_gsheet_matrix_cached(sheet_id):
+    """Đọc toàn bộ dữ liệu sheet1 từ Google Sheets và cache 60 giây để tránh lỗi 429 Quota."""
+    gc = _get_gspread_client()
+    sh = gc.open_by_key(sheet_id)
+    return sh.sheet1.get_all_values()
+
+
+def clear_gsheet_cache():
+    """Xóa cache ngay sau khi ghi dữ liệu mới lên Google Sheets."""
+    _fetch_gsheet_matrix_cached.clear()
+
+
+def _matrix_to_df(values):
+    """Chuyển matrix đọc từ Google Sheets sang DataFrame chuẩn hóa tên cột."""
     if not values:
         return pd.DataFrame()
     headers = [str(h).strip() if str(h).strip() else f"Col_{i+1}" for i, h in enumerate(values[0])]
@@ -160,6 +173,7 @@ def _df_to_worksheet(ws, df):
     payload = [headers] + rows_list
     ws.clear()
     ws.update("A1", payload, value_input_option="USER_ENTERED")
+    clear_gsheet_cache()
 
 
 def _norm_ma_dv(val):
@@ -225,7 +239,7 @@ def _infer_don_vi_ql(ma_dv, ten_dv=""):
 def _ensure_gl_extra_columns(path_gl, sheet_id_gl=None, sync_gsheet=True):
     """
     Tự động đảm bảo file gl_tienmo có cả 2 cột DON VI XL và DON VI QL ở cuối hàng tiêu đề hàng 2
-    (không làm lệch các cột TRONG KHO và DON VI hiện có) và đẩy lên Google Sheets.
+    (không làm lệch các cột TRONG KHO và DON VI hiện có) và đẩy lên Google Sheets nếu được yêu cầu.
     """
     if not os.path.exists(path_gl):
         return
@@ -268,11 +282,8 @@ def _ensure_gl_extra_columns(path_gl, sheet_id_gl=None, sync_gsheet=True):
 
 
 def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl, force_init_default=False):
-    """Tải bảng tính gl_tienmo từ Google Sheets về file tạm và tự thêm/điền cột DON VI QL."""
-    gc = _get_gspread_client()
-    sh = gc.open_by_key(sheet_id_gl)
-    ws = sh.sheet1
-    matrix = ws.get_all_values()
+    """Tải bảng tính gl_tienmo từ Google Sheets (qua cache 60s) về file tạm."""
+    matrix = _fetch_gsheet_matrix_cached(sheet_id_gl)
 
     if not matrix and force_init_default:
         row0 = [np.nan, np.nan, "TRONG KHO"] + [np.nan] * 18 + ["DON VI"] + [np.nan] * 18
@@ -322,7 +333,7 @@ def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl, force_init_default=False):
         parsed_rows.append(new_r)
 
     pd.DataFrame(parsed_rows).to_excel(path_gl, index=False, header=False)
-    _ensure_gl_extra_columns(path_gl, sheet_id_gl=sheet_id_gl, sync_gsheet=True)
+    _ensure_gl_extra_columns(path_gl, sheet_id_gl=sheet_id_gl, sync_gsheet=False)
 
 
 def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
@@ -353,15 +364,15 @@ def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
 
     ws.clear()
     ws.update("A1", out_matrix, value_input_option="USER_ENTERED")
+    clear_gsheet_cache()
 
 
 def load_ds_gdtm(path_ds, sheet_id_ds=None):
-    """Đọc dữ liệu Ds_giaodichtienmoi từ Google Sheets (ưu tiên trên đám mây) hoặc file tạm."""
+    """Đọc dữ liệu Ds_giaodichtienmoi từ Google Sheets (qua cache 60s) hoặc file tạm."""
     sid = sheet_id_ds or _resolve_sheet_id("SHEET_ID_DS_GDTM")
     if sid:
-        gc = _get_gspread_client()
-        sh = gc.open_by_key(sid)
-        df = _worksheet_to_df(sh.sheet1)
+        values = _fetch_gsheet_matrix_cached(sid)
+        df = _matrix_to_df(values)
         return _ensure_ds_columns(df)
 
     if os.path.exists(path_ds):
@@ -674,25 +685,6 @@ def _filter_gl_rows_by_role(rows_data, headers, role_upper, canbo_info):
     return []
 
 
-def ensure_row_exists_in_gl(ws, kho_code, ten_kho=""):
-    """Tự động thêm dòng mới vào file Sổ cái nếu mã đơn vị/kho chưa tồn tại."""
-    if not kho_code or str(kho_code).strip() == "" or str(kho_code).strip().lower() == "nan":
-        return None
-
-    target_str = _norm_ma_dv(kho_code)
-    for r in range(3, ws.max_row + 1):
-        cell_val = ws.cell(row=r, column=1).value
-        if cell_val is not None and _norm_ma_dv(cell_val) == target_str:
-            return r
-
-    new_row_idx = ws.max_row + 1
-    ws.cell(row=new_row_idx, column=1, value=str(kho_code).strip())
-    ws.cell(row=new_row_idx, column=2, value=str(ten_kho).strip() if ten_kho else f"ĐƠN VỊ {str(kho_code).strip()}")
-    for c in range(3, ws.max_column + 1):
-        ws.cell(row=new_row_idx, column=c, value=0.0)
-    return new_row_idx
-
-
 def _get_row_index_by_ma_dv(ws, kho_code):
     """Tìm dòng trên GL theo MA DON VI (cột 1)."""
     target = _norm_ma_dv(kho_code)
@@ -828,7 +820,6 @@ def validate_chi_kha_dung(path_gl, thu_chi_val, loai_nv_val, don_vi_xl_val, ma_k
     dvxl = str(don_vi_xl_val or "").strip()
     makh = str(ma_kh_val or "").strip()
 
-    # TH1 & TH2: THU Chi nhánh / THU NHNN -> không chặn chi
     if tc == "THU" and lnv in ["Chi nhánh", "NHNN"]:
         return True, ""
 
@@ -959,7 +950,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             cell_sum = ws.cell(row=target_row, column=sum_col_idx, value=new_sum)
             cell_sum.number_format = "#,##0"
 
-    # TH1: THU + Chi nhánh -> tăng TRONG KHO dòng 990 và DON VI XL; tăng DON VI dòng MA KH CCCD
     if thu_chi == "THU" and loai_nv == "Chi nhánh":
         if idx_makh is None:
             return False, f"Lỗi: Mã chi nhánh '{ma_kh}' phải có sẵn trong Sổ cái gl_tienmo!"
@@ -967,14 +957,12 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # TH2: THU + NHNN -> tăng cả TRONG KHO và DON VI ở dòng 990 và DON VI XL
     elif thu_chi == "THU" and loai_nv == "NHNN":
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_990, True, ccmg_data, dv_map, 40)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
-    # TH3: CHI + Nội bộ -> giảm cả TRONG KHO và DON VI dòng DON VI XL; tăng cả TRONG KHO và DON VI dòng MA KH CCCD
     elif thu_chi == "CHI" and loai_nv == "Nội bộ":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có trong Sổ cái gl_tienmo!"
@@ -985,7 +973,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         apply_delta_block_wb(idx_makh, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # TH4: CHI + Chi nhánh -> giảm TRONG KHO dòng DON VI XL; giảm DON VI dòng MA KH CCCD
     elif thu_chi == "CHI" and loai_nv == "Chi nhánh":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có trong Sổ cái gl_tienmo!"
@@ -994,7 +981,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
 
-    # TH5: CHI + Cá Nhân / NG
     elif thu_chi == "CHI" and loai_nv in ["Cá Nhân", "NG"]:
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có trong Sổ cái gl_tienmo!"
@@ -1006,7 +992,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         else:
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
 
-    # TH6: CHI + Tạm ứng -> giảm cả TRONG KHO và DON VI dòng DON VI XL; tăng DON VI dòng MA KH CCCD
     elif thu_chi == "CHI" and loai_nv == "Tạm ứng":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có trong Sổ cái gl_tienmo!"
@@ -1015,7 +1000,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # TH7: THU + Hoàn ứng -> tăng cả TRONG KHO và DON VI dòng DON VI XL; giảm DON VI dòng MA KH CCCD
     elif thu_chi == "THU" and loai_nv == "Hoàn ứng":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có trong Sổ cái gl_tienmo!"
@@ -1024,7 +1008,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
-    # TH8: CHI + Điều chuyển CN -> giảm DON VI dòng DON VI XL; tăng DON VI dòng MA KH CCCD
     elif thu_chi == "CHI" and loai_nv == "Điều chuyển CN":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có trong Sổ cái gl_tienmo!"
