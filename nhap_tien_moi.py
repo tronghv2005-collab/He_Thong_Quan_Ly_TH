@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, date
 import os
+import re
 import tempfile
 import openpyxl
 from io import BytesIO
@@ -17,6 +18,58 @@ GSHEET_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
 ]
+
+
+def _parse_vn_number(val):
+    """
+    Chuyển chuỗi số từ Google Sheet (hỗ trợ cả '200.000', '100.000.000.000' và '200,000')
+    về float chính xác, tránh lỗi float('200.000') -> 200.0 và ValueError -> 0.0.
+    """
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        return 0.0
+
+    # Định dạng ngăn nghìn bằng dấu chấm: '200.000', '100.000.000.000'
+    if re.fullmatch(r"[+-]?\d{1,3}(?:\.\d{3})+", s):
+        return float(s.replace(".", ""))
+
+    # Định dạng ngăn nghìn bằng dấu phẩy: '200,000', '100,000,000,000'
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", s):
+        return float(s.replace(",", ""))
+
+    # Hỗn hợp cả '.' và ','
+    if "." in s and "," in s:
+        if s.rfind(",") > s.rfind("."):
+            return float(s.replace(".", "").replace(",", "."))
+        return float(s.replace(",", ""))
+
+    if "." in s:
+        parts = s.split(".")
+        if len(parts[-1]) == 3 and all(len(p) == 3 for p in parts[1:]):
+            return float(s.replace(".", ""))
+        try:
+            return float(s)
+        except Exception:
+            return 0.0
+
+    if "," in s:
+        parts = s.split(",")
+        if len(parts[-1]) == 3 and all(len(p) == 3 for p in parts[1:]):
+            return float(s.replace(",", ""))
+        try:
+            return float(s.replace(",", "."))
+        except Exception:
+            return 0.0
+
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
 
 
 def _get_writable_dir(preferred_dir, fallback_name):
@@ -106,9 +159,8 @@ def _matrix_to_df(values):
             or col == "SO SEQ"
         )
         if is_num:
-            df[col] = pd.to_numeric(
-                df[col].astype(str).str.replace(",", "").str.strip().replace("", np.nan),
-                errors="coerce",
+            df[col] = df[col].apply(
+                lambda x: np.nan if str(x).strip() == "" or str(x).strip().lower() == "nan" else _parse_vn_number(x)
             )
     return df
 
@@ -252,6 +304,22 @@ def _infer_don_vi_ql(ma_dv, ten_dv=""):
     return _detect_base_code(s_ma)
 
 
+def _is_meta_text_header(header_val):
+    h_norm = str(header_val or "").strip().lower().replace("_", " ")
+    return h_norm in [
+        "ma don vi",
+        "mã đơn vị",
+        "ten don vi",
+        "tên đơn vị",
+        "don vi ql",
+        "đơn vị ql",
+        "donvi ql",
+        "don vi xl",
+        "đơn vị xl",
+        "donvi xl",
+    ]
+
+
 def _ensure_gl_extra_columns(path_gl, sheet_id_gl=None, sync_gsheet=False):
     """
     Cập nhật bổ sung giá trị DON VI XL / DON VI QL cho các dòng có sẵn trên sổ cái gl_tienmo
@@ -298,7 +366,7 @@ def _ensure_gl_extra_columns(path_gl, sheet_id_gl=None, sync_gsheet=False):
 
 
 def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl):
-    """Đọc sổ cái gl_tienmo có sẵn từ Google Sheets (qua cache 60s) về file tạm để thao tác."""
+    """Đọc sổ cái gl_tienmo có sẵn từ Google Sheets (qua cache 60s) về file tạm giữ nguyên số cột & số liệu."""
     matrix = _fetch_gsheet_matrix_cached(sheet_id_gl)
 
     if not matrix:
@@ -306,18 +374,16 @@ def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl):
         return
 
     max_c = max(len(r) for r in matrix)
+    header_row_2 = matrix[1] if len(matrix) > 1 else []
     parsed_rows = []
     for r_idx, r in enumerate(matrix):
         padded = r + [""] * (max_c - len(r))
         new_r = []
         for c_idx, cell_val in enumerate(padded):
             s = str(cell_val).strip()
-            if r_idx >= 2 and 2 <= c_idx <= 39:
-                try:
-                    clean_num = float(s.replace(",", "")) if s != "" else 0.0
-                    new_r.append(clean_num)
-                except Exception:
-                    new_r.append(0.0)
+            h_name = header_row_2[c_idx] if c_idx < len(header_row_2) else ""
+            if r_idx >= 2 and c_idx >= 2 and not _is_meta_text_header(h_name):
+                new_r.append(_parse_vn_number(s))
             else:
                 new_r.append(s if s != "" else np.nan)
         parsed_rows.append(new_r)
@@ -327,7 +393,7 @@ def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl):
 
 
 def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
-    """Ghi đè dữ liệu sổ cái đã cập nhật lên Google Sheets."""
+    """Ghi đè dữ liệu sổ cái đã cập nhật lên Google Sheets giữ nguyên toàn bộ số cột."""
     gc = _get_gspread_client()
     sh = gc.open_by_key(sheet_id_gl)
     ws = sh.sheet1
@@ -335,19 +401,18 @@ def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
     wb = openpyxl.load_workbook(path_gl, data_only=False)
     ws_loc = wb.active
 
+    header_row_2 = [ws_loc.cell(row=2, column=c).value for c in range(1, ws_loc.max_column + 1)]
     out_matrix = []
     for r in range(1, ws_loc.max_row + 1):
         row_items = []
         for c in range(1, ws_loc.max_column + 1):
             val = ws_loc.cell(row=r, column=c).value
+            h_name = header_row_2[c - 1] if (c - 1) < len(header_row_2) else ""
             if val is None or (isinstance(val, float) and np.isnan(val)):
                 row_items.append("")
-            elif r >= 3 and 3 <= c <= 40:
-                try:
-                    fval = float(str(val).replace(",", "").strip())
-                    row_items.append(int(fval) if fval.is_integer() else fval)
-                except Exception:
-                    row_items.append(str(val))
+            elif r >= 3 and c >= 3 and not _is_meta_text_header(h_name):
+                fval = _parse_vn_number(val)
+                row_items.append(int(round(fval)) if fval.is_integer() else fval)
             else:
                 row_items.append(str(val))
         out_matrix.append(row_items)
@@ -472,10 +537,7 @@ def get_donvi_denominations_from_gl(path_gl, kho_code):
             for mg in DENOMINATIONS:
                 if mg in dv_to_cols:
                     val_to = ws.cell(row=target_row, column=dv_to_cols[mg]).value
-                    try:
-                        so_to = int(float(val_to)) if val_to is not None and str(val_to).strip() != "" else 0
-                    except Exception:
-                        so_to = 0
+                    so_to = int(round(_parse_vn_number(val_to)))
                     result[mg] = max(0, so_to)
     except Exception:
         pass
@@ -688,25 +750,14 @@ def _extract_row_ccmg(row_series):
             val_to = row_series[mg]
         elif str(mg) in row_series and pd.notna(row_series[str(mg)]):
             val_to = row_series[str(mg)]
-        try:
-            ccmg[mg] = float(val_to)
-        except Exception:
-            ccmg[mg] = 0.0
+        ccmg[mg] = _parse_vn_number(val_to)
     return ccmg
 
 
 def _get_outflow_dv_targets_8_cases(thu_chi_val, loai_nv_val, don_vi_xl_val, ma_kh_val):
     """
     Trả về danh sách các mã MA DON VI (thuộc khối DON VI) cần kiểm tra tồn >= số lượng yêu cầu
-    theo đúng 8 trường hợp (không bao giờ coi 990 là DON VI XL):
-      - TH1 (THU + Chi nhánh): không kiểm tra chi
-      - TH2 (THU + NHNN): không kiểm tra chi
-      - TH3 (CHI + Nội bộ): kiểm tra dòng MA DON VI == DON VI XL (DON VI >=)
-      - TH4 (CHI + Chi nhánh): kiểm tra cả DON VI XL (DON VI >=) và MA KH CCCD (DON VI >=)
-      - TH5 (CHI + Cá Nhân / NG): kiểm tra dòng MA DON VI == DON VI XL (DON VI >=)
-      - TH6 (CHI + Tạm ứng): kiểm tra dòng MA DON VI == DON VI XL (DON VI >=)
-      - TH7 (THU + Hoàn ứng): kiểm tra dòng MA DON VI == MA KH CCCD (DON VI >=)
-      - TH8 (CHI + Điều chuyển CN): kiểm tra cả DON VI XL (DON VI >=) và MA KH CCCD (DON VI >=)
+    theo đúng 8 trường hợp (không bao giờ coi 990 là DON VI XL).
     """
     tc = str(thu_chi_val or "").strip().upper()
     lnv = str(loai_nv_val or "").strip()
@@ -820,10 +871,7 @@ def validate_chi_kha_dung(path_gl, thu_chi_val, loai_nv_val, don_vi_xl_val, ma_k
                     return False, f"❌ Không Đủ Chi tại {role_label} '{raw_code}': Thiếu cột DON VI mệnh giá {mg:,} VNĐ."
 
                 raw_val = ws.cell(row=row_idx, column=to_col).value
-                try:
-                    hien_co = float(raw_val) if raw_val is not None and str(raw_val).strip() != "" else 0.0
-                except Exception:
-                    hien_co = 0.0
+                hien_co = _parse_vn_number(raw_val)
 
                 da_duyet = float(pending_duyet.get((code_norm, mg), 0.0))
                 da_cho = float(pending_cho.get((code_norm, mg), 0.0))
@@ -856,11 +904,17 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
     except Exception as e:
         return False, f"Không thể mở file Sổ cái gl_tienmo: {e}"
 
+    header_row_2 = [ws.cell(row=2, column=c).value for c in range(1, ws.max_column + 1)]
     for r in range(3, ws.max_row + 1):
         for c in range(3, ws.max_column + 1):
+            h_name = header_row_2[c - 1] if (c - 1) < len(header_row_2) else ""
+            if _is_meta_text_header(h_name):
+                continue
             cell = ws.cell(row=r, column=c)
             if cell.value is None or str(cell.value).strip() == "" or str(cell.value).strip().lower() == "nan":
                 cell.value = 0.0
+            else:
+                cell.value = _parse_vn_number(cell.value)
 
     thu_chi = str(row_item.get("THU CHI", "")).strip().upper()
     loai_nv = str(row_item.get("LOAI NV", "")).strip()
@@ -905,41 +959,35 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
                 to_col = kho_block_map[mg]["to_col"]
                 tt_col = kho_block_map[mg]["tt_col"]
 
-                cur_to_val = ws.cell(row=target_row, column=to_col).value
-                cur_to = float(cur_to_val) if cur_to_val is not None and str(cur_to_val).strip() != "" else 0.0
+                cur_to = _parse_vn_number(ws.cell(row=target_row, column=to_col).value)
                 new_to = (cur_to + so_to) if is_tang else max(0.0, cur_to - so_to)
                 cell_to = ws.cell(row=target_row, column=to_col, value=new_to)
                 cell_to.number_format = "#,##0"
 
-                cur_tt_val = ws.cell(row=target_row, column=tt_col).value
-                cur_tt = float(cur_tt_val) if cur_tt_val is not None and str(cur_tt_val).strip() != "" else 0.0
+                cur_tt = _parse_vn_number(ws.cell(row=target_row, column=tt_col).value)
                 new_tt = (cur_tt + thanh_tien) if is_tang else max(0.0, cur_tt - thanh_tien)
                 cell_tt = ws.cell(row=target_row, column=tt_col, value=new_tt)
                 cell_tt.number_format = "#,##0"
 
         if sum_col_idx <= ws.max_column:
-            cur_sum_val = ws.cell(row=target_row, column=sum_col_idx).value
-            cur_sum = float(cur_sum_val) if cur_sum_val is not None and str(cur_sum_val).strip() != "" else 0.0
+            cur_sum = _parse_vn_number(ws.cell(row=target_row, column=sum_col_idx).value)
             new_sum = max(0.0, cur_sum + total_tt_delta)
             cell_sum = ws.cell(row=target_row, column=sum_col_idx, value=new_sum)
             cell_sum.number_format = "#,##0"
 
     if thu_chi == "THU" and loai_nv == "Chi nhánh":
-        # TH1: DON VI XL tăng TRONG KHO; 990 tăng TRONG KHO; MA KH CCCD (nếu có dòng GL) tăng DON VI
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "THU" and loai_nv == "NHNN":
-        # TH2: DON VI XL tăng TRONG KHO và DON VI; 990 tăng TRONG KHO và DON VI
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_990, True, ccmg_data, dv_map, 40)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Nội bộ":
-        # TH3: DON VI XL giảm TRONG KHO và DON VI; MA KH CCCD (nếu có dòng GL) tăng TRONG KHO và DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
@@ -949,7 +997,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Chi nhánh":
-        # TH4: DON VI XL giảm TRONG KHO; MA KH CCCD (nếu có dòng GL) giảm DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
@@ -957,10 +1004,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv in ["Cá Nhân", "NG"]:
-        # TH5:
-        # - Nếu DON VI XL là mã GDV (*.GDV): chỉ giảm DON VI của dòng GDV đó
-        # - Nếu DON VI XL là mã kho/hub (như 990.1, ...): giảm cả TRONG KHO và DON VI của DON VI XL,
-        #   đồng thời giảm cả TRONG KHO và DON VI của kho tổng 990
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         if _is_gdv_code(don_vi_xl):
@@ -974,7 +1017,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Tạm ứng":
-        # TH6: DON VI XL giảm TRONG KHO và DON VI; MA KH CCCD (nếu có dòng GL) tăng DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
@@ -983,7 +1025,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "THU" and loai_nv == "Hoàn ứng":
-        # TH7: MA KH CCCD (nếu có dòng GL) giảm DON VI; DON VI XL tăng TRONG KHO và DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         if idx_makh is not None:
@@ -992,7 +1033,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
     elif thu_chi == "CHI" and loai_nv == "Điều chuyển CN":
-        # TH8: DON VI XL giảm DON VI; MA KH CCCD (nếu có dòng GL) tăng DON VI
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
         apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
@@ -2580,14 +2620,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
 
                     for idx, h in enumerate(raw_headers):
                         h_str = str(h).strip() if pd.notna(h) and str(h).strip() else f"Col_{idx+1}"
-                        if idx < 2 or str(h).strip().lower().replace("_", " ") in [
-                            "don vi ql",
-                            "đơn vị ql",
-                            "donvi ql",
-                            "don vi xl",
-                            "đơn vị xl",
-                            "donvi xl",
-                        ]:
+                        if idx < 2 or _is_meta_text_header(h_str):
                             unique_headers.append(h_str)
                         else:
                             block_suffix = " (Kho)" if idx < 21 else " (ĐV)"
@@ -2611,26 +2644,21 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         df_gl_display = df_gl_display[mask]
 
                     st.markdown("---")
-                    st.markdown("###### 📊 Bảng Số Dư Tồn Quỹ:")
+                    st.markdown(f"###### 📊 Bảng Số Dư Tồn Quỹ ({df_gl_display.shape[1]} cột):")
 
                     df_gl_formatted = df_gl_display.copy()
                     for col_idx in range(2, df_gl_formatted.shape[1]):
                         col_name = df_gl_formatted.columns[col_idx]
-                        if str(col_name).strip().lower().replace("_", " ") in [
-                            "don vi ql",
-                            "đơn vị ql",
-                            "donvi ql",
-                            "don vi xl",
-                            "đơn vị xl",
-                            "donvi xl",
-                        ]:
+                        raw_h_name = raw_headers[col_idx] if col_idx < len(raw_headers) else ""
+                        if _is_meta_text_header(raw_h_name):
                             continue
-                        col_vals = df_gl_formatted[col_name].values.ravel()
-                        df_gl_formatted[col_name] = (
-                            pd.to_numeric(pd.Series(col_vals), errors="coerce")
-                            .fillna(0)
-                            .apply(lambda x: f"{int(x):,}" if x == int(x) else f"{x:,.2f}")
-                        )
+                        col_vals = df_gl_formatted[col_name].tolist()
+                        df_gl_formatted[col_name] = [
+                            f"{int(round(_parse_vn_number(v))):,}"
+                            if _parse_vn_number(v).is_integer()
+                            else f"{_parse_vn_number(v):,.2f}"
+                            for v in col_vals
+                        ]
 
                     st.dataframe(df_gl_formatted, use_container_width=True)
 
@@ -2643,12 +2671,11 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     for r_idx, row in enumerate(export_matrix, start=1):
                         for c_idx, val in enumerate(row, start=1):
                             cell = ws_gl_out.cell(row=r_idx, column=c_idx, value=val)
-                            if r_idx >= 3 and c_idx > 2 and val is not None:
-                                try:
-                                    cell.value = float(val)
-                                    cell.number_format = "#,##0"
-                                except Exception:
-                                    pass
+                            h_name_c = raw_headers[c_idx - 1] if (c_idx - 1) < len(raw_headers) else ""
+                            if r_idx >= 3 and c_idx > 2 and val is not None and not _is_meta_text_header(h_name_c):
+                                num_v = _parse_vn_number(val)
+                                cell.value = int(round(num_v)) if num_v.is_integer() else num_v
+                                cell.number_format = "#,##0"
 
                     wb_gl_out.save(output_gl)
                     gl_excel_data = output_gl.getvalue()
