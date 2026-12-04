@@ -5,4 +5,5 @@ openpyxl
 xlsxwriter
 python-docx
 numpy
-
+gspread
+google-auth
