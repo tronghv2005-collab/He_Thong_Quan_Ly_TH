@@ -1,14 +1,27 @@
-import pandas as pd
+import os
+import re
+import json
+import uuid
 import numpy as np
+import pandas as pd
+from datetime import datetime
+from pathlib import Path
+import openpyxl
 from openpyxl import load_workbook
 from openpyxl.styles import Font, Alignment, PatternFill
 from openpyxl.utils import get_column_letter
-import openpyxl
-import os
-import re
-import uuid
-from pathlib import Path
 
+from docx import Document
+from docx.shared import Inches, Pt, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+from docx.oxml import parse_xml
+from docx.oxml.ns import nsdecls
+
+
+# ==============================================================================
+# 1. CÁC HÀM TIỀN XỬ LÝ & TỔNG HỢP DỮ LIỆU GỐC (BC_th.py)
+# ==============================================================================
 
 def no_accent_vietnamese(s):
     s = str(s).lower()
@@ -611,3 +624,614 @@ def write_to_template(final_table, template_path, output_path, start_prev=None, 
 
     wb.save(output_path)
     wb.close()
+
+
+# ==============================================================================
+# 2. ĐỘNG CƠ PHÂN TÍCH THÔNG MINH, SO SÁNH ĐƠN VỊ, THU - CHI & XUẤT WORD AI
+# ==============================================================================
+
+def _calc_pct_change(curr_val, prev_val):
+    curr_v = float(curr_val or 0.0)
+    prev_v = float(prev_val or 0.0)
+    if abs(prev_v) < 1e-9:
+        return None if abs(curr_v) < 1e-9 else 100.0
+    return (curr_v - prev_v) / abs(prev_v) * 100.0
+
+
+def _fmt_num(val, decimals=0):
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "-"
+    if decimals == 0:
+        return f"{val:,.0f}"
+    return f"{val:,.{decimals}f}"
+
+
+def _fmt_pct(val):
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return "Mới phát sinh"
+    sign = "+" if val > 0 else ""
+    return f"{sign}{val:,.1f}%"
+
+
+def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
+    """
+    Phân tích biến động các chỉ số từng cơ sở, so sánh chéo giữa các cơ sở,
+    đánh giá cân đối Thu - Chi và chấm điểm thông minh.
+    """
+    if final_table is None or final_table.empty:
+        return {
+            "df_don_vi": pd.DataFrame(),
+            "df_thu_chi": pd.DataFrame(),
+            "df_bien_dong_nv": pd.DataFrame(),
+            "center_metrics": {},
+        }
+
+    df = final_table.copy()
+    for col in df.columns:
+        if col not in ["LoaiNghiepVu", "CoSo", "LoaiDoiTuong"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
+
+    df_dv_base = df[
+        (df["CoSo"] != "Toàn trung tâm")
+        & (~df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"]))
+        & (df["LoaiDoiTuong"] == "Toàn bộ")
+    ].copy()
+
+    if df_dv_base.empty:
+        df_dv_base = df[
+            (df["CoSo"] != "Toàn trung tâm")
+            & (~df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"]))
+        ].copy()
+
+    agg_cols = [
+        "Tinh_Luot_Kỳ Trước", "Tinh_Luot_Kỳ Báo Cáo",
+        "Tinh_Phong_Kỳ Trước", "Tinh_Phong_Kỳ Báo Cáo",
+        "VND_ThanhTien_Kỳ Trước", "VND_ThanhTien_Kỳ Báo Cáo",
+        "USD_ThanhTien_Kỳ Trước", "USD_ThanhTien_Kỳ Báo Cáo",
+        "Bo_VND_Kỳ Trước", "Bo_VND_Kỳ Báo Cáo",
+        "Tinh_KM_Tuyen_Kỳ Trước", "Tinh_KM_Tuyen_Kỳ Báo Cáo",
+    ]
+    existing_agg = {c: "sum" for c in agg_cols if c in df_dv_base.columns}
+    df_don_vi = df_dv_base.groupby("CoSo", as_index=False).agg(existing_agg)
+
+    df_tc_raw = df[df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"])].copy()
+    all_coso_tc = [c for c in df["CoSo"].unique() if str(c).strip() != ""]
+
+    tc_rows = []
+    for cs in all_coso_tc:
+        sub = df_tc_raw[df_tc_raw["CoSo"] == cs]
+
+        def _get_val(nv_name, col_name):
+            r = sub[sub["LoaiNghiepVu"] == nv_name]
+            return float(r[col_name].sum()) if (not r.empty and col_name in r.columns) else 0.0
+
+        thu_prev = _get_val("Tổng Thu", "VND_ThanhTien_Kỳ Trước")
+        thu_curr = _get_val("Tổng Thu", "VND_ThanhTien_Kỳ Báo Cáo")
+        chi_prev = _get_val("Tổng Chi", "VND_ThanhTien_Kỳ Trước")
+        chi_curr = _get_val("Tổng Chi", "VND_ThanhTien_Kỳ Báo Cáo")
+
+        thu_nb_curr = _get_val("Tổng thu nội bộ", "VND_ThanhTien_Kỳ Báo Cáo")
+        chi_nb_curr = _get_val("Tổng chi nội bộ", "VND_ThanhTien_Kỳ Báo Cáo")
+
+        net_prev = thu_prev - chi_prev
+        net_curr = thu_curr - chi_curr
+        ratio_tc = (thu_curr / chi_curr) if chi_curr > 0 else np.nan
+
+        if thu_curr == 0 and chi_curr == 0:
+            trang_thai_tc = "Không phát sinh"
+        elif net_curr > 0:
+            trang_thai_tc = "Thu ròng (Thặng dư tiền mặt)"
+        elif net_curr < 0:
+            trang_thai_tc = "Chi ròng (Nhu cầu tiếp quỹ lớn)"
+        else:
+            trang_thai_tc = "Cân bằng Thu - Chi"
+
+        tc_rows.append({
+            "CoSo": cs,
+            "Thu_KyTruoc": thu_prev,
+            "Thu_KyBaoCao": thu_curr,
+            "BienDong_Thu_Pct": _calc_pct_change(thu_curr, thu_prev),
+            "Chi_KyTruoc": chi_prev,
+            "Chi_KyBaoCao": chi_curr,
+            "BienDong_Chi_Pct": _calc_pct_change(chi_curr, chi_prev),
+            "ChenhLech_ThuChi_KyTruoc": net_prev,
+            "ChenhLech_ThuChi_KyBaoCao": net_curr,
+            "TyLe_Thu_Chi": ratio_tc,
+            "Thu_NoiBo_KyBaoCao": thu_nb_curr,
+            "Chi_NoiBo_KyBaoCao": chi_nb_curr,
+            "TrangThai_ThuChi": trang_thai_tc,
+        })
+
+    df_thu_chi = pd.DataFrame(tc_rows)
+
+    mask_unit = df_thu_chi["CoSo"] != "Toàn trung tâm"
+    tong_thu_units = df_thu_chi.loc[mask_unit, "Thu_KyBaoCao"].sum()
+    tong_chi_units = df_thu_chi.loc[mask_unit, "Chi_KyBaoCao"].sum()
+
+    df_thu_chi["TyTrong_Thu_Pct"] = np.where(
+        mask_unit & (tong_thu_units > 0),
+        df_thu_chi["Thu_KyBaoCao"] / tong_thu_units * 100.0,
+        np.where(~mask_unit, 100.0, 0.0),
+    )
+    df_thu_chi["TyTrong_Chi_Pct"] = np.where(
+        mask_unit & (tong_chi_units > 0),
+        df_thu_chi["Chi_KyBaoCao"] / tong_chi_units * 100.0,
+        np.where(~mask_unit, 100.0, 0.0),
+    )
+
+    df_unit_eval = pd.merge(
+        df_don_vi,
+        df_thu_chi[df_thu_chi["CoSo"] != "Toàn trung tâm"],
+        on="CoSo",
+        how="outer",
+    ).fillna(0.0)
+
+    if not df_unit_eval.empty:
+        df_unit_eval["BienDong_Luot_Pct"] = df_unit_eval.apply(
+            lambda r: _calc_pct_change(r.get("Tinh_Luot_Kỳ Báo Cáo", 0), r.get("Tinh_Luot_Kỳ Trước", 0)), axis=1
+        )
+        df_unit_eval["BienDong_VND_Pct"] = df_unit_eval.apply(
+            lambda r: _calc_pct_change(r.get("VND_ThanhTien_Kỳ Báo Cáo", 0), r.get("VND_ThanhTien_Kỳ Trước", 0)), axis=1
+        )
+        df_unit_eval["BienDong_KM_Pct"] = df_unit_eval.apply(
+            lambda r: _calc_pct_change(r.get("Tinh_KM_Tuyen_Kỳ Báo Cáo", 0), r.get("Tinh_KM_Tuyen_Kỳ Trước", 0)), axis=1
+        )
+
+        df_unit_eval["DoanhSo_MoiChuyen_Ty"] = np.where(
+            df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"] > 0,
+            (df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] / df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"]) / 1e9,
+            0.0,
+        )
+        df_unit_eval["Diem_MoiChuyen"] = np.where(
+            df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"] > 0,
+            df_unit_eval["Tinh_Phong_Kỳ Báo Cáo"] / df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"],
+            0.0,
+        )
+
+        max_vnd = max(df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"].max(), 1.0)
+        max_ds_chuyen = max(df_unit_eval["DoanhSo_MoiChuyen_Ty"].max(), 1.0)
+        max_diem_chuyen = max(df_unit_eval["Diem_MoiChuyen"].max(), 1.0)
+        max_abs_net = max(df_unit_eval["ChenhLech_ThuChi_KyBaoCao"].abs().max(), 1.0)
+
+        s_quymo = 35.0 * (df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] / max_vnd)
+        s_thuchi = (17.5 + 17.5 * (df_unit_eval["ChenhLech_ThuChi_KyBaoCao"] / max_abs_net)).clip(0.0, 35.0)
+        s_hieusuat = (
+            15.0 * (df_unit_eval["DoanhSo_MoiChuyen_Ty"] / max_ds_chuyen)
+            + 15.0 * (df_unit_eval["Diem_MoiChuyen"] / max_diem_chuyen)
+        )
+
+        df_unit_eval["Diem_ThongMinh"] = (s_quymo + s_thuchi + s_hieusuat).round(1)
+        df_unit_eval = df_unit_eval.sort_values("Diem_ThongMinh", ascending=False).reset_index(drop=True)
+        df_unit_eval["XepHang"] = df_unit_eval.index + 1
+
+        def _nhan_xet_ngan(r):
+            notes = []
+            bd_chi = r.get("BienDong_Chi_Pct")
+            bd_thu = r.get("BienDong_Thu_Pct")
+            if bd_chi is not None and not np.isnan(bd_chi) and bd_chi > 20:
+                notes.append(f"Chi tăng mạnh ({bd_chi:+.1f}%)")
+            if bd_thu is not None and not np.isnan(bd_thu) and bd_thu > 20:
+                notes.append(f"Thu tăng tốt ({bd_thu:+.1f}%)")
+            if r["ChenhLech_ThuChi_KyBaoCao"] < 0:
+                notes.append("Chi vượt Thu (cần cân đối nguồn tiếp quỹ)")
+            elif r["ChenhLech_ThuChi_KyBaoCao"] > 0:
+                notes.append("Thu vượt Chi (nguồn tiền mặt dồi dào)")
+            return "; ".join(notes) if notes else "Vận hành ổn định"
+
+        df_unit_eval["NhanXet_TuDong"] = df_unit_eval.apply(_nhan_xet_ngan, axis=1)
+
+    df_nv = df[
+        (df["CoSo"] != "Toàn trung tâm")
+        & (~df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"]))
+        & (df["LoaiDoiTuong"] == "Toàn bộ")
+    ].copy()
+    if df_nv.empty:
+        df_nv = df[~df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"])].copy()
+
+    df_bien_dong_nv = df_nv.groupby("LoaiNghiepVu", as_index=False).agg({
+        "Tinh_Luot_Kỳ Trước": "sum",
+        "Tinh_Luot_Kỳ Báo Cáo": "sum",
+        "VND_ThanhTien_Kỳ Trước": "sum",
+        "VND_ThanhTien_Kỳ Báo Cáo": "sum",
+    })
+    df_bien_dong_nv["BienDong_Luot_Pct"] = df_bien_dong_nv.apply(
+        lambda r: _calc_pct_change(r["Tinh_Luot_Kỳ Báo Cáo"], r["Tinh_Luot_Kỳ Trước"]), axis=1
+    )
+    df_bien_dong_nv["BienDong_VND_Pct"] = df_bien_dong_nv.apply(
+        lambda r: _calc_pct_change(r["VND_ThanhTien_Kỳ Báo Cáo"], r["VND_ThanhTien_Kỳ Trước"]), axis=1
+    )
+    df_bien_dong_nv = df_bien_dong_nv.sort_values("VND_ThanhTien_Kỳ Báo Cáo", ascending=False).reset_index(drop=True)
+
+    center_row = df_thu_chi[df_thu_chi["CoSo"] == "Toàn trung tâm"]
+    center_metrics = center_row.iloc[0].to_dict() if not center_row.empty else {}
+
+    return {
+        "df_don_vi": df_unit_eval,
+        "df_thu_chi": df_thu_chi,
+        "df_bien_dong_nv": df_bien_dong_nv,
+        "center_metrics": center_metrics,
+    }
+
+
+def _generate_rule_based_narrative(analysis: dict, start_prev, end_prev, start_curr, end_curr) -> dict:
+    df_u = analysis["df_don_vi"]
+    cm = analysis["center_metrics"]
+
+    thu_curr = cm.get("Thu_KyBaoCao", 0.0)
+    chi_curr = cm.get("Chi_KyBaoCao", 0.0)
+    net_curr = cm.get("ChenhLech_ThuChi_KyBaoCao", 0.0)
+    bd_thu = _fmt_pct(cm.get("BienDong_Thu_Pct"))
+    bd_chi = _fmt_pct(cm.get("BienDong_Chi_Pct"))
+
+    tong_quan = (
+        f"Trong kỳ báo cáo từ {start_curr.strftime('%d/%m/%Y')} đến {end_curr.strftime('%d/%m/%Y')} "
+        f"(so với kỳ trước {start_prev.strftime('%d/%m/%Y')} - {end_prev.strftime('%d/%m/%Y')}), "
+        f"tổng doanh số Thu tiền mặt toàn Trung tâm đạt {_fmt_num(thu_curr)} VND ({bd_thu}), "
+        f"tổng doanh số Chi tiền mặt đạt {_fmt_num(chi_curr)} VND ({bd_chi}). "
+        f"Chênh lệch Thu - Chi ròng toàn hệ thống ở mức {_fmt_num(net_curr)} VND "
+        f"({cm.get('TrangThai_ThuChi', 'Cân bằng')})."
+    )
+
+    danh_gia_don_vi = []
+    if not df_u.empty:
+        top1 = df_u.iloc[0]
+        danh_gia_don_vi.append(
+            f"• Đơn vị dẫn đầu hiệu suất tổng hợp: {top1['CoSo']} (Điểm đánh giá: {top1['Diem_ThongMinh']}/100, "
+            f"xếp hạng #1), chiếm {top1['TyTrong_Thu_Pct']:.1f}% tỷ trọng Thu và {top1['TyTrong_Chi_Pct']:.1f}% tỷ trọng Chi toàn Trung tâm, "
+            f"hiệu suất bình quân đạt {top1['DoanhSo_MoiChuyen_Ty']:.2f} tỷ VND/chuyến."
+        )
+        for _, r in df_u.iterrows():
+            danh_gia_don_vi.append(
+                f"• {r['CoSo']} (Hạng #{int(r['XepHang'])} - {r['Diem_ThongMinh']}đ): "
+                f"Thu {_fmt_num(r['Thu_KyBaoCao'])} VND ({_fmt_pct(r['BienDong_Thu_Pct'])}), "
+                f"Chi {_fmt_num(r['Chi_KyBaoCao'])} VND ({_fmt_pct(r['BienDong_Chi_Pct'])}), "
+                f"Chênh lệch ròng {_fmt_num(r['ChenhLech_ThuChi_KyBaoCao'])} VND — {r['NhanXet_TuDong']}."
+            )
+
+    thu_chi_text = (
+        "Cơ cấu dòng tiền giữa các cơ sở cho thấy sự phân hóa rõ rệt giữa nhóm cơ sở thặng dư thu gom "
+        "và nhóm cơ sở có áp lực chi tiếp quỹ cao. Các cơ sở có chênh lệch Thu - Chi âm sâu cần được ưu tiên "
+        "điều hòa tiền mặt nội bộ từ các cơ sở đang thặng dư trước khi cân đối nộp/lĩnh với NHNN."
+    )
+
+    de_xuat = [
+        "1. Điều hòa tồn quỹ nội bộ: Chủ động điều chuyển tiền mặt từ các cơ sở có trạng thái Thu ròng sang các cơ sở Chi ròng để giảm tần suất giao dịch với NHNN.",
+        "2. Tối ưu dây tuyến tiếp quỹ: Rà soát các cơ sở có số lượt chuyến tăng nhanh nhưng doanh số/chuyến thấp để ghép tuyến thu gom/tiếp quỹ trong ngày.",
+        "3. Kiểm soát biến động đột biến: Theo dõi sát các cơ sở có tỷ lệ tăng Chi hoặc giảm Thu vượt ngưỡng 20% so với kỳ trước để dự báo hạn mức tồn quỹ kịp thời.",
+    ]
+
+    return {
+        "tong_quan": tong_quan,
+        "danh_gia_don_vi": "\n".join(danh_gia_don_vi),
+        "phan_tich_thu_chi": thu_chi_text,
+        "de_xuat_dieu_hanh": "\n".join(de_xuat),
+        "nguon_phan_tich": "Hệ thống đánh giá định lượng thông minh (Rule-based Engine)",
+    }
+
+
+def generate_ai_executive_insights(analysis: dict, start_prev, end_prev, start_curr, end_curr, api_key: str = "") -> dict:
+    fallback = _generate_rule_based_narrative(analysis, start_prev, end_prev, start_curr, end_curr)
+
+    resolved_key = str(api_key or os.environ.get("GEMINI_API_KEY", "")).strip()
+    if not resolved_key:
+        try:
+            import streamlit as st
+            resolved_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+        except Exception:
+            pass
+
+    if not resolved_key:
+        return fallback
+
+    try:
+        from google import genai
+
+        df_u = analysis["df_don_vi"]
+        df_nv = analysis["df_bien_dong_nv"]
+        cm = analysis["center_metrics"]
+
+        payload_summary = {
+            "ky_truoc": f"{start_prev.strftime('%d/%m/%Y')} - {end_prev.strftime('%d/%m/%Y')}",
+            "ky_bao_cao": f"{start_curr.strftime('%d/%m/%Y')} - {end_curr.strftime('%d/%m/%Y')}",
+            "toan_trung_tam": {
+                "tong_thu_vnd": round(cm.get("Thu_KyBaoCao", 0.0)),
+                "bien_dong_thu_pct": round(cm.get("BienDong_Thu_Pct") or 0.0, 2),
+                "tong_chi_vnd": round(cm.get("Chi_KyBaoCao", 0.0)),
+                "bien_dong_chi_pct": round(cm.get("BienDong_Chi_Pct") or 0.0, 2),
+                "chenh_lech_thu_chi_vnd": round(cm.get("ChenhLech_ThuChi_KyBaoCao", 0.0)),
+            },
+            "chi_tiet_tung_co_so": df_u[
+                [
+                    "CoSo", "XepHang", "Diem_ThongMinh",
+                    "Tinh_Luot_Kỳ Trước", "Tinh_Luot_Kỳ Báo Cáo", "BienDong_Luot_Pct",
+                    "Thu_KyBaoCao", "BienDong_Thu_Pct", "TyTrong_Thu_Pct",
+                    "Chi_KyBaoCao", "BienDong_Chi_Pct", "TyTrong_Chi_Pct",
+                    "ChenhLech_ThuChi_KyBaoCao", "DoanhSo_MoiChuyen_Ty", "TrangThai_ThuChi"
+                ]
+            ].round(2).to_dict(orient="records") if not df_u.empty else [],
+            "top_nghiep_vu": df_nv.head(8).round(2).to_dict(orient="records") if not df_nv.empty else [],
+        }
+
+        prompt = f"""
+Bạn là Chuyên gia Phân tích Quản trị Trung tâm Quản lý & Dịch vụ Kho quỹ ngân hàng.
+Dựa trên dữ liệu tổng hợp dưới đây (JSON), hãy viết nhận xét điều hành súc tích, sắc bén, dùng số liệu thực tế bằng tiếng Việt chuẩn văn phong báo cáo ngân hàng.
+
+Dữ liệu:
+{json.dumps(payload_summary, ensure_ascii=False)}
+
+Yêu cầu trả về đúng định dạng JSON với 4 khóa sau (không bọc markdown ```json):
+{{
+  "tong_quan": "Đoạn tổng quan biến động toàn Trung tâm giữa 2 kỳ (3-4 câu, nêu rõ con số Thu, Chi, chênh lệch ròng và % tăng/giảm).",
+  "danh_gia_don_vi": "Đánh giá so sánh chéo giữa các cơ sở (nêu rõ cơ sở dẫn đầu, cơ sở biến động mạnh nhất, hiệu suất chuyến xe; trình bày dạng gạch đầu dòng •).",
+  "phan_tich_thu_chi": "Phân tích chuyên sâu cán cân Thu - Chi của từng cơ sở, chỉ ra đơn vị thặng dư tiền mặt và đơn vị thâm hụt/áp lực chi tiếp quỹ cao.",
+  "de_xuat_dieu_hanh": "3 kiến nghị điều hành cụ thể về điều hòa tồn quỹ nội bộ, tối ưu tuyến tiếp quỹ và kiểm soát rủi ro (đánh số 1, 2, 3)."
+}}
+"""
+        client = genai.Client(api_key=resolved_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        raw_text = str(response.text or "").strip()
+        raw_text = raw_text.replace("```json", "").replace("```", "").strip()
+        parsed = json.loads(raw_text)
+
+        return {
+            "tong_quan": str(parsed.get("tong_quan", fallback["tong_quan"])).strip(),
+            "danh_gia_don_vi": str(parsed.get("danh_gia_don_vi", fallback["danh_gia_don_vi"])).strip(),
+            "phan_tich_thu_chi": str(parsed.get("phan_tich_thu_chi", fallback["phan_tich_thu_chi"])).strip(),
+            "de_xuat_dieu_hanh": str(parsed.get("de_xuat_dieu_hanh", fallback["de_xuat_dieu_hanh"])).strip(),
+            "nguon_phan_tich": "Trợ lý AI Điều hành Kho quỹ (Gemini AI + Statistical Engine)",
+        }
+    except Exception:
+        return fallback
+
+
+def _style_word_table(table, headers, rows_data, right_align_cols=None):
+    if right_align_cols is None:
+        right_align_cols = set()
+
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    tblPr = table._tbl.tblPr
+    borders = parse_xml(
+        f'<w:tblBorders {nsdecls("w")}>'
+        '<w:top w:val="single" w:sz="6" w:space="0" w:color="BFBFBF"/>'
+        '<w:bottom w:val="single" w:sz="6" w:space="0" w:color="BFBFBF"/>'
+        '<w:left w:val="single" w:sz="6" w:space="0" w:color="BFBFBF"/>'
+        '<w:right w:val="single" w:sz="6" w:space="0" w:color="BFBFBF"/>'
+        '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+        '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+        "</w:tblBorders>"
+    )
+    tblPr.append(borders)
+
+    hdr_cells = table.rows[0].cells
+    for idx, text in enumerate(headers):
+        cell = hdr_cells[idx]
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="1F4E78"/>')
+        cell._tc.get_or_add_tcPr().append(shading)
+        p = cell.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        p.paragraph_format.space_before = Pt(3)
+        p.paragraph_format.space_after = Pt(3)
+        run = p.add_run(str(text))
+        run.bold = True
+        run.font.name = "Times New Roman"
+        run.font.size = Pt(9.5)
+        run.font.color.rgb = RGBColor(255, 255, 255)
+
+    for r_idx, row_vals in enumerate(rows_data):
+        row = table.add_row()
+        is_total_row = any("toàn trung tâm" in str(v).lower() for v in row_vals)
+        bg_hex = "D9E1F2" if is_total_row else ("F9FAFC" if r_idx % 2 == 1 else "FFFFFF")
+
+        for c_idx, val in enumerate(row_vals):
+            cell = row.cells[c_idx]
+            cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            shading = parse_xml(f'<w:shd {nsdecls("w")} w:fill="{bg_hex}"/>')
+            cell._tc.get_or_add_tcPr().append(shading)
+            p = cell.paragraphs[0]
+            p.paragraph_format.space_before = Pt(2)
+            p.paragraph_format.space_after = Pt(2)
+
+            if c_idx in right_align_cols:
+                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            elif c_idx == 0 and len(str(val)) <= 6:
+                p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            else:
+                p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+
+            run = p.add_run(str(val))
+            run.font.name = "Times New Roman"
+            run.font.size = Pt(9.5)
+            if is_total_row or c_idx == 0:
+                run.bold = True
+
+
+def export_smart_word_report(
+    final_table: pd.DataFrame,
+    output_docx_path: str,
+    start_prev,
+    end_prev,
+    start_curr,
+    end_curr,
+    use_ai: bool = True,
+    gemini_api_key: str = "",
+) -> dict:
+    analysis = analyze_smart_report_data(final_table)
+    if use_ai:
+        insights = generate_ai_executive_insights(
+            analysis, start_prev, end_prev, start_curr, end_curr, api_key=gemini_api_key
+        )
+    else:
+        insights = _generate_rule_based_narrative(analysis, start_prev, end_prev, start_curr, end_curr)
+
+    doc = Document()
+
+    for section in doc.sections:
+        section.top_margin = Inches(0.7)
+        section.bottom_margin = Inches(0.7)
+        section.left_margin = Inches(0.7)
+        section.right_margin = Inches(0.7)
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Times New Roman"
+    normal_style.font.size = Pt(11.5)
+
+    def _add_heading_1(text):
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(10)
+        p.paragraph_format.space_after = Pt(4)
+        r = p.add_run(text)
+        r.bold = True
+        r.font.name = "Times New Roman"
+        r.font.size = Pt(12.5)
+        r.font.color.rgb = RGBColor(31, 78, 120)
+        return p
+
+    def _add_body(text, bold_prefix=""):
+        for line in str(text).split("\n"):
+            if not line.strip():
+                continue
+            p = doc.add_paragraph()
+            p.paragraph_format.space_before = Pt(2)
+            p.paragraph_format.space_after = Pt(4)
+            p.paragraph_format.line_spacing = 1.2
+            if bold_prefix:
+                rb = p.add_run(bold_prefix)
+                rb.bold = True
+                rb.font.name = "Times New Roman"
+                rb.font.size = Pt(11.5)
+                bold_prefix = ""
+            r = p.add_run(line.strip())
+            r.font.name = "Times New Roman"
+            r.font.size = Pt(11.5)
+
+    p_org = doc.add_paragraph()
+    p_org.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_org = p_org.add_run("TRUNG TÂM QUẢN LÝ VÀ DỊCH VỤ KHO QUỸ")
+    r_org.bold = True
+    r_org.font.size = Pt(12)
+    r_org.font.color.rgb = RGBColor(31, 78, 120)
+
+    p_title = doc.add_paragraph()
+    p_title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_title = p_title.add_run("BÁO CÁO PHÂN TÍCH BIẾN ĐỘNG HOẠT ĐỘNG & CÂN ĐỐI THU CHI CÁC ĐƠN VỊ")
+    r_title.bold = True
+    r_title.font.size = Pt(14)
+    r_title.font.color.rgb = RGBColor(31, 78, 120)
+
+    p_sub = doc.add_paragraph()
+    p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_sub = p_sub.add_run(
+        f"Kỳ báo cáo: {start_curr.strftime('%d/%m/%Y')} – {end_curr.strftime('%d/%m/%Y')}  |  "
+        f"Kỳ so sánh: {start_prev.strftime('%d/%m/%Y')} – {end_prev.strftime('%d/%m/%Y')}\n"
+        f"Nguồn phân tích: {insights['nguon_phan_tich']} • Ngày xuất: {datetime.now().strftime('%d/%m/%Y %H:%M')}"
+    )
+    r_sub.italic = True
+    r_sub.font.size = Pt(10)
+    r_sub.font.color.rgb = RGBColor(90, 90, 90)
+
+    _add_heading_1("I. TỔNG QUAN ĐIỀU HÀNH TOÀN TRUNG TÂM")
+    _add_body(insights["tong_quan"])
+
+    _add_heading_1("II. ĐÁNH GIÁ CÂN ĐỐI THU – CHI THEO TỪNG ĐƠN VỊ (VND)")
+    _add_body(insights["phan_tich_thu_chi"])
+
+    df_tc = analysis["df_thu_chi"]
+    if not df_tc.empty:
+        tc_headers = [
+            "Đơn vị / Cơ sở",
+            "Tổng Thu Kỳ BC",
+            "Biến động Thu",
+            "Tổng Chi Kỳ BC",
+            "Biến động Chi",
+            "Chênh lệch Thu - Chi",
+            "Tỷ trọng Thu/Chi",
+            "Đánh giá dòng tiền",
+        ]
+        tc_rows = []
+        for _, r in df_tc.iterrows():
+            tc_rows.append([
+                r["CoSo"],
+                _fmt_num(r["Thu_KyBaoCao"]),
+                _fmt_pct(r["BienDong_Thu_Pct"]),
+                _fmt_num(r["Chi_KyBaoCao"]),
+                _fmt_pct(r["BienDong_Chi_Pct"]),
+                _fmt_num(r["ChenhLech_ThuChi_KyBaoCao"]),
+                f"{r['TyTrong_Thu_Pct']:.1f}% / {r['TyTrong_Chi_Pct']:.1f}%",
+                r["TrangThai_ThuChi"],
+            ])
+        tbl_tc = doc.add_table(rows=1, cols=len(tc_headers))
+        _style_word_table(tbl_tc, tc_headers, tc_rows, right_align_cols={1, 2, 3, 4, 5, 6})
+
+    _add_heading_1("III. SO SÁNH BIẾN ĐỘNG CHỈ SỐ & XẾP HẠNG CÁC ĐƠN VỊ")
+    _add_body(insights["danh_gia_don_vi"])
+
+    df_u = analysis["df_don_vi"]
+    if not df_u.empty:
+        u_headers = [
+            "Hạng",
+            "Cơ sở",
+            "Lượt chuyến (Kỳ BC)",
+            "BĐ Lượt",
+            "Doanh số VND (Kỳ BC)",
+            "BĐ Doanh số",
+            "DS/Chuyến (Tỷ)",
+            "Điểm ĐG",
+            "Nhận xét nhanh",
+        ]
+        u_rows = []
+        for _, r in df_u.iterrows():
+            u_rows.append([
+                f"#{int(r['XepHang'])}",
+                r["CoSo"],
+                _fmt_num(r["Tinh_Luot_Kỳ Báo Cáo"]),
+                _fmt_pct(r["BienDong_Luot_Pct"]),
+                _fmt_num(r["VND_ThanhTien_Kỳ Báo Cáo"]),
+                _fmt_pct(r["BienDong_VND_Pct"]),
+                f"{r['DoanhSo_MoiChuyen_Ty']:.2f}",
+                f"{r['Diem_ThongMinh']:.1f}/100",
+                r["NhanXet_TuDong"],
+            ])
+        tbl_u = doc.add_table(rows=1, cols=len(u_headers))
+        _style_word_table(tbl_u, u_headers, u_rows, right_align_cols={2, 3, 4, 5, 6, 7})
+
+    _add_heading_1("IV. BIẾN ĐỘNG THEO NHÓM NGHIỆP VỤ TRỌNG YẾU")
+    df_nv = analysis["df_bien_dong_nv"].head(12)
+    if not df_nv.empty:
+        nv_headers = [
+            "Loại nghiệp vụ",
+            "Lượt Kỳ Trước",
+            "Lượt Kỳ BC",
+            "BĐ Lượt",
+            "Doanh số VND Kỳ Trước",
+            "Doanh số VND Kỳ BC",
+            "BĐ Doanh số",
+        ]
+        nv_rows = []
+        for _, r in df_nv.iterrows():
+            nv_rows.append([
+                r["LoaiNghiepVu"],
+                _fmt_num(r["Tinh_Luot_Kỳ Trước"]),
+                _fmt_num(r["Tinh_Luot_Kỳ Báo Cáo"]),
+                _fmt_pct(r["BienDong_Luot_Pct"]),
+                _fmt_num(r["VND_ThanhTien_Kỳ Trước"]),
+                _fmt_num(r["VND_ThanhTien_Kỳ Báo Cáo"]),
+                _fmt_pct(r["BienDong_VND_Pct"]),
+            ])
+        tbl_nv = doc.add_table(rows=1, cols=len(nv_headers))
+        _style_word_table(tbl_nv, nv_headers, nv_rows, right_align_cols={1, 2, 3, 4, 5, 6})
+
+    _add_heading_1("V. KIẾN NGHỊ & ĐỀ XUẤT GIẢI PHÁP ĐIỀU HÀNH")
+    _add_body(insights["de_xuat_dieu_hanh"])
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_docx_path)), exist_ok=True)
+    doc.save(output_docx_path)
+
+    return {
+        "docx_path": output_docx_path,
+        "analysis": analysis,
+        "insights": insights,
+    }
