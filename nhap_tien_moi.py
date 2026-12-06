@@ -163,6 +163,7 @@ def _ensure_ds_columns(df):
         "BAN TT",
         "DIEN GIAI",
         "LOAI GD",
+        "NOP KHO",
     ] + [f"{mg}_THU" for mg in DENOMINATIONS] + ["TONG THU"]
 
     for col in extra_cols:
@@ -1079,6 +1080,205 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
     return True, "Hạch toán đúng dòng trên Sổ cái và cập nhật Google Sheet gl_tienmo thành công!"
 
 
+def _aggregate_nop_kho_from_tx(df_tx, ngay_lam_viec, don_vi_xl_filter=""):
+    """
+    Lấy toàn bộ giao dịch LOAI NV in ['Cá Nhân', 'NG'], cột NOP KHO đang trắng, NGAY HIEU LUC == ngay_lam_viec.
+    Các cột {mg}_THU lưu sẵn SỐ TỜ nhập ở màn hình N -> cộng thẳng số tờ, nhân mg ra thành tiền.
+    """
+    if df_tx is None or df_tx.empty:
+        empty_to = {mg: 0 for mg in DENOMINATIONS}
+        empty_tt = {mg: 0 for mg in DENOMINATIONS}
+        return pd.DataFrame(), empty_to, empty_tt, 0
+
+    df_work = _ensure_ds_columns(df_tx.copy())
+
+    loai_nv_series = df_work.get("LOAI NV", pd.Series("", index=df_work.index)).astype(str).str.strip().str.lower()
+    mask_loai = loai_nv_series.isin(["cá nhân", "ca nhan", "ng"])
+
+    nop_kho_series = df_work["NOP KHO"].fillna("").astype(str).str.strip()
+    mask_nop_trang = nop_kho_series.isin(["", "nan", "none", "nat"])
+
+    target_date = ngay_lam_viec.date() if isinstance(ngay_lam_viec, datetime) else ngay_lam_viec
+    hl_dates = pd.to_datetime(df_work.get("NGAY HIEU LUC", pd.Series(dtype=str)), errors="coerce").dt.date
+    mask_ngay = hl_dates == target_date
+
+    mask_final = mask_loai & mask_nop_trang & mask_ngay
+
+    if don_vi_xl_filter and str(don_vi_xl_filter).strip() not in ["", "TẤT CẢ"]:
+        dv_target = _norm_ma_dv(don_vi_xl_filter)
+        mask_dv = df_work.get("DON VI XL", pd.Series("", index=df_work.index)).apply(_norm_ma_dv) == dv_target
+        mask_final = mask_final & mask_dv
+
+    df_matched = df_work[mask_final].copy()
+
+    so_to_nop_map = {mg: 0 for mg in DENOMINATIONS}
+    thanh_tien_map = {mg: 0 for mg in DENOMINATIONS}
+    tong_tien = 0
+
+    if not df_matched.empty:
+        for mg in DENOMINATIONS:
+            col_thu = f"{mg}_THU"
+            if col_thu in df_matched.columns:
+                sum_so_to = sum(_parse_vn_number(v) for v in df_matched[col_thu].tolist())
+            else:
+                sum_so_to = 0.0
+            so_to = max(0, int(round(sum_so_to)))
+            tt = so_to * mg
+            so_to_nop_map[mg] = so_to
+            thanh_tien_map[mg] = tt
+            tong_tien += tt
+
+    return df_matched, so_to_nop_map, thanh_tien_map, tong_tien
+
+
+def _build_nop_kho_a4_html(ngay_lam_viec, don_vi_xl_label, so_to_nop_map, thanh_tien_map, tong_tien, so_gd):
+    sorted_denoms = sorted(DENOMINATIONS, reverse=True)
+    rows_html = []
+    for mg in sorted_denoms:
+        so_to = int(_parse_vn_number(so_to_nop_map.get(mg, 0)))
+        tt = int(_parse_vn_number(thanh_tien_map.get(mg, so_to * mg)))
+        rows_html.append(
+            f"""
+            <tr>
+                <td class="num-right">{mg:,}</td>
+                <td class="num-right">{so_to:,}</td>
+                <td class="num-right">{tt:,}</td>
+            </tr>
+            """
+        )
+
+    ngay_str = ngay_lam_viec.strftime("%d/%m/%Y") if hasattr(ngay_lam_viec, "strftime") else str(ngay_lam_viec)
+    dv_text = f" - ĐVXL: {don_vi_xl_label}" if don_vi_xl_label and don_vi_xl_label != "TẤT CẢ" else ""
+
+    return f"""
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<title>NỘP TIỀN VỀ KHO - {ngay_str}</title>
+<style>
+  @page {{
+    size: A4 portrait;
+    margin: 14mm 12mm;
+  }}
+  body {{
+    font-family: "Times New Roman", Times, serif;
+    color: #000000;
+    margin: 0;
+    padding: 12px;
+    font-size: 13pt;
+  }}
+  .doc-title {{
+    text-align: center;
+    font-weight: 700;
+    font-size: 18pt;
+    margin: 0 0 8px 0;
+    letter-spacing: 0.5px;
+  }}
+  .meta-line {{
+    text-align: center;
+    margin: 0 0 14px 0;
+    font-size: 12.5pt;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5pt;
+  }}
+  th, td {{
+    border: 1px solid #000000;
+    padding: 7px 10px;
+  }}
+  th {{
+    text-align: center;
+    font-weight: 700;
+    background-color: #f3f4f6;
+  }}
+  .num-right {{
+    text-align: right;
+  }}
+  .total-row td {{
+    font-weight: 700;
+    background-color: #fafafa;
+  }}
+  .sign-table {{
+    width: 100%;
+    border-collapse: collapse;
+    border: none;
+    margin-top: 24px;
+    font-size: 13pt;
+  }}
+  .sign-table td {{
+    border: none;
+    padding: 4px 8px;
+    text-align: center;
+    vertical-align: top;
+    width: 50%;
+  }}
+  .sign-space {{
+    height: 64px;
+  }}
+  .print-btn-bar {{
+    margin-bottom: 12px;
+    text-align: right;
+  }}
+  .print-btn {{
+    padding: 8px 16px;
+    font-size: 12pt;
+    font-weight: 600;
+    cursor: pointer;
+    background: #1d4ed8;
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+  }}
+  @media print {{
+    .no-print {{
+      display: none !important;
+    }}
+    body {{
+      padding: 0;
+    }}
+  }}
+</style>
+</head>
+<body>
+  <div class="print-btn-bar no-print">
+    <button class="print-btn" onclick="window.print()">🖨️ In Bảng Nộp Tiền Về Kho (A4 Dọc)</button>
+  </div>
+  <div class="doc-title">NỘP TIỀN VỀ KHO</div>
+  <div class="meta-line">Ngày làm việc (= Ngày hiệu lực): <strong>{ngay_str}</strong>{dv_text} | Số GD: <strong>{so_gd:,}</strong></div>
+  <table>
+    <thead>
+      <tr>
+        <th>MỆNH GIÁ</th>
+        <th>SỐ TỜ</th>
+        <th>THÀNH TIỀN</th>
+      </tr>
+    </thead>
+    <tbody>
+      {''.join(rows_html)}
+      <tr class="total-row">
+        <td colspan="2">TỔNG TIỀN</td>
+        <td class="num-right">{int(round(tong_tien)):,}</td>
+      </tr>
+    </tbody>
+  </table>
+  <table class="sign-table">
+    <tr>
+      <td><strong>Người nộp tiền</strong></td>
+      <td><strong>Thủ quỹ / Kiểm soát kho</strong></td>
+    </tr>
+    <tr>
+      <td class="sign-space"></td>
+      <td class="sign-space"></td>
+    </tr>
+  </table>
+</body>
+</html>
+"""
+
+
 def _build_phieu_chi_a4_html(ten_kh, doi_so_to_map, nop_so_to_map, tong_nop_override=None):
     sorted_denoms = sorted(DENOMINATIONS, reverse=True)
     tong_doi_tt = 0
@@ -1444,6 +1644,8 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
         st.session_state["persistent_type"] = None
     if "phieu_chi_print_data" not in st.session_state:
         st.session_state["phieu_chi_print_data"] = None
+    if "nop_kho_print_data" not in st.session_state:
+        st.session_state["nop_kho_print_data"] = None
 
     for mg in DENOMINATIONS:
         if f"to_{mg}" not in st.session_state or isinstance(st.session_state[f"to_{mg}"], (int, float)):
@@ -1523,6 +1725,34 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
             with col_dl2:
                 if st.button("✖️ Đóng Phiếu Chi", key="btn_close_phieu_chi", use_container_width=True):
                     st.session_state["phieu_chi_print_data"] = None
+                    st.rerun()
+        st.markdown("---")
+
+    if st.session_state.get("nop_kho_print_data"):
+        nk_data = st.session_state["nop_kho_print_data"]
+        html_nop_kho = _build_nop_kho_a4_html(
+            ngay_lam_viec=nk_data.get("ngay_lam_viec", date.today()),
+            don_vi_xl_label=nk_data.get("don_vi_xl", "TẤT CẢ"),
+            so_to_nop_map=nk_data.get("so_to_nop_map", {}),
+            thanh_tien_map=nk_data.get("thanh_tien_map", {}),
+            tong_tien=nk_data.get("tong_tien", 0),
+            so_gd=nk_data.get("so_gd", 0),
+        )
+        with st.container(border=True):
+            st.markdown("##### 🖨️ Bảng Kê NỘP TIỀN VỀ KHO (A4 Dọc)")
+            st.components.v1.html(html_nop_kho, height=580, scrolling=True)
+            col_nk1, col_nk2 = st.columns(2)
+            with col_nk1:
+                st.download_button(
+                    label="📄 Tải Bảng NỘP TIỀN VỀ KHO (.html để mở/in A4)",
+                    data=html_nop_kho.encode("utf-8"),
+                    file_name=f"NopTienVeKho_{date.today().strftime('%Y%m%d')}.html",
+                    mime="text/html",
+                    use_container_width=True,
+                )
+            with col_nk2:
+                if st.button("✖️ Đóng Bảng Nộp Tiền", key="btn_close_nop_kho_a4", use_container_width=True):
+                    st.session_state["nop_kho_print_data"] = None
                     st.rerun()
         st.markdown("---")
 
@@ -1863,6 +2093,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                         "BAN TT",
                                         "DIEN GIAI",
                                         "LOAI GD",
+                                        "NOP KHO",
                                     ]
                                     + [f"{d}_THU" for d in DENOMINATIONS]
                                     + ["TONG THU"]
@@ -1895,6 +2126,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                 "TEN NV": str(ten_nv_ng).strip() if is_ng_mode else "",
                                 "BAN TT": str(ban_tt_ng).strip() if is_ng_mode else "",
                                 "DIEN GIAI": str(dien_giai_ng).strip() if is_ng_mode else "",
+                                "NOP KHO": "",
                             }
 
                             for idx_mg, mg in enumerate(DENOMINATIONS):
@@ -2608,12 +2840,12 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                                     df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "NGUOI XL"] = str(current_user)
                                                     df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "TONG THU"] = float(so_tien_doi_thuc_te)
 
+                                                    # Lưu thẳng SỐ TỜ nhập ở màn hình N vào các cột {mg}_THU
                                                     for mg in DENOMINATIONS:
-                                                        cnt_val = 0.0 if is_ck else float(xl_nop_to_map.get(mg, 0))
-                                                        amt_thu = cnt_val * mg
+                                                        so_to_thu = 0.0 if is_ck else float(xl_nop_to_map.get(mg, 0))
                                                         col_thu_name = f"{mg}_THU"
                                                         if col_thu_name in df_mgr.columns:
-                                                            df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, col_thu_name] = float(amt_thu)
+                                                            df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, col_thu_name] = so_to_thu
 
                                                     save_ds_gdtm(df_mgr, path_ds, sheet_id_ds=sheet_id_ds)
 
@@ -2629,7 +2861,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                                     del st.session_state["xl_cn_seq"]
                                                     st.session_state["persistent_msg"] = (
                                                         f"🎉 Hoàn Thành GD thành công cho SEQ {target_xl_seq} ({loai_nv_xl}): "
-                                                        f"đã đối chiếu khớp số tiền và hạch toán kho thành công!"
+                                                        f"đã lưu số tờ các cột _THU và hạch toán kho thành công!"
                                                     )
                                                     st.session_state["persistent_type"] = "success"
                                                     st.rerun()
@@ -2738,6 +2970,76 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                     if st.button("↩️ Hủy Bỏ", key="btn_gdv_cancel_ccmg", use_container_width=True):
                                         del st.session_state["sua_seq_dang_chon_gdv"]
                                         st.rerun()
+
+                    st.markdown("---")
+                    with st.container(border=True):
+                        st.markdown("##### 🏦 Nộp Tiền Thu Được Về Quỹ (Cá Nhân / NG)")
+                        nk_c1, nk_c2 = st.columns(2)
+                        with nk_c1:
+                            ngay_lam_viec_nk = st.date_input("📅 Ngày Làm Việc (= Ngày Hiệu Lực)", value=date.today(), key="nk_ngay_lam_viec")
+                        with nk_c2:
+                            dv_nk_opts = ["TẤT CẢ"] + [c.split(" - ")[0].strip() for c in coso_options]
+                            dv_nk_sel = st.selectbox("🏢 Lọc Đơn Vị Xử Lý (tùy chọn)", dv_nk_opts, key="nk_don_vi_xl")
+
+                        df_nk_matched, nk_so_to_map, nk_tt_map, nk_tong_tien = _aggregate_nop_kho_from_tx(
+                            df_mgr,
+                            ngay_lam_viec=ngay_lam_viec_nk,
+                            don_vi_xl_filter=dv_nk_sel,
+                        )
+
+                        if df_nk_matched.empty:
+                            st.info(
+                                f"ℹ️ Không có giao dịch `Cá Nhân` / `NG` nào có cột `NOP KHO` đang trắng với Ngày hiệu lực = `{ngay_lam_viec_nk.strftime('%d/%m/%Y')}`."
+                            )
+                        else:
+                            st.caption(
+                                f"Tìm thấy **{len(df_nk_matched):,}** giao dịch đủ điều kiện nộp kho | "
+                                f"Tổng tiền: **{nk_tong_tien:,.0f} VNĐ**"
+                            )
+
+                            summary_rows = []
+                            for mg in sorted(DENOMINATIONS, reverse=True):
+                                summary_rows.append(
+                                    {
+                                        "MỆNH GIÁ": f"{mg:,}",
+                                        "SỐ TỜ": f"{nk_so_to_map[mg]:,}",
+                                        "THÀNH TIỀN": f"{nk_tt_map[mg]:,}",
+                                    }
+                                )
+                            summary_rows.append(
+                                {
+                                    "MỆNH GIÁ": "TỔNG TIỀN",
+                                    "SỐ TỜ": "",
+                                    "THÀNH TIỀN": f"{int(round(nk_tong_tien)):,}",
+                                }
+                            )
+                            st.table(pd.DataFrame(summary_rows))
+
+                            if st.button("✅ Xác Nhận Nộp Tiền Về Kho & In Bảng", type="primary", key="btn_xac_nhan_nop_kho", use_container_width=True):
+                                try:
+                                    df_save_nk = _ensure_ds_columns(df_mgr.copy())
+                                    df_save_nk["NOP KHO"] = df_save_nk["NOP KHO"].astype(str)
+                                    df_save_nk.loc[df_nk_matched.index, "NOP KHO"] = "NOP KHO"
+                                    save_ds_gdtm(df_save_nk, path_ds, sheet_id_ds=sheet_id_ds)
+
+                                    st.session_state["nop_kho_print_data"] = {
+                                        "ngay_lam_viec": ngay_lam_viec_nk,
+                                        "don_vi_xl": dv_nk_sel,
+                                        "so_to_nop_map": nk_so_to_map,
+                                        "thanh_tien_map": nk_tt_map,
+                                        "tong_tien": nk_tong_tien,
+                                        "so_gd": len(df_nk_matched),
+                                    }
+                                    st.session_state["persistent_msg"] = (
+                                        f"🎉 Đã xác nhận nộp kho cho {len(df_nk_matched):,} giao dịch (tổng {nk_tong_tien:,.0f} VNĐ), "
+                                        f"cập nhật cột NOP KHO và mở bảng in A4!"
+                                    )
+                                    st.session_state["persistent_type"] = "success"
+                                    st.rerun()
+                                except Exception as ex:
+                                    st.session_state["persistent_msg"] = f"❌ Lỗi khi xác nhận nộp kho: {ex}"
+                                    st.session_state["persistent_type"] = "error"
+                                    st.rerun()
 
     # =========================================================================
     # TAB 5: BÁO CÁO
