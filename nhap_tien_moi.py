@@ -251,16 +251,6 @@ def _is_under_990(code_norm):
     return False
 
 
-def _should_affect_990_and_tk(code_norm, block_name):
-    """
-    Với đơn vị *.GDV và trừ khối DON VI: chỉ trừ đúng khối DON VI của chính GDV đó,
-    không tác động kho tổng 990.
-    """
-    if _is_gdv_code(code_norm) and block_name == "DON VI":
-        return False
-    return True
-
-
 def _detect_base_code(raw_val):
     s = str(raw_val or "").strip().lower()
     if not s or s == "nan":
@@ -501,6 +491,9 @@ def get_list_accounts_from_gl(path_gl):
 
 
 def get_donvi_denominations_from_gl(path_gl, kho_code):
+    """
+    Lấy toàn bộ số tờ theo mệnh giá ở khối DON VI của dòng khớp kho_code (dùng cho Hoàn ứng).
+    """
     result = {mg: 0 for mg in DENOMINATIONS}
     if not kho_code or str(kho_code).strip() == "" or not os.path.exists(path_gl):
         return result
@@ -511,11 +504,11 @@ def get_donvi_denominations_from_gl(path_gl, kho_code):
         header_row = [ws.cell(row=2, column=c).value for c in range(1, ws.max_column + 1)]
 
         dv_to_cols = {}
-        for col_idx_1based in range(22, min(40, ws.max_column + 1)):
+        for col_idx_1based in range(22, ws.max_column + 1):
             val = header_row[col_idx_1based - 1]
             try:
                 mg_val = int(float(val))
-                if mg_val in DENOMINATIONS:
+                if mg_val in DENOMINATIONS and mg_val not in dv_to_cols:
                     dv_to_cols[mg_val] = col_idx_1based
             except Exception:
                 pass
@@ -743,13 +736,14 @@ def _extract_row_ccmg(row_series):
 
 def _get_outflow_dv_targets_8_cases(thu_chi_val, loai_nv_val, don_vi_xl_val, ma_kh_val):
     """
-    Trả về danh sách (code_norm, role_label, block_name) cần kiểm tra tồn khả dụng trước khi xuất/chi:
-    - CHI + Nội bộ: DON VI XL (DON VI)
-    - CHI + Chi nhánh: DON VI XL (DON VI) và MA KH CCCD (DON VI)
-    - CHI + Cá Nhân / NG: DON VI XL (DON VI)
-    - CHI + Tạm ứng: DON VI XL (DON VI) và DON VI XL (TRONG KHO)
-    - THU + Hoàn ứng: MA KH CCCD (DON VI)
-    - CHI + Điều chuyển CN: CHỈ kiểm tra khả năng chi của DON VI XL (DON VI)
+    Chỉ kiểm tra các giao dịch CHI và chỉ xét đúng đối tượng/khối bị trừ (không xét đối tượng nhận):
+    - CHI + Điều chuyển CN: DON VI XL (DON VI)
+    - CHI + Chi nhánh: DON VI XL (TRONG KHO) và MA KH CCCD (DON VI)
+    - CHI + Nội bộ: DON VI XL (TRONG KHO) và DON VI XL (DON VI)
+    - CHI + Tạm ứng: DON VI XL (TRONG KHO) và DON VI XL (DON VI)
+    - CHI + Cá Nhân / NG:
+        + Nếu DON VI XL là *.GDV: DON VI XL (DON VI)
+        + Nếu DON VI XL là kho 990.x: DON VI XL (TRONG KHO) và DON VI XL (DON VI)
     """
     tc = str(thu_chi_val or "").strip().upper()
     lnv = str(loai_nv_val or "").strip()
@@ -757,27 +751,33 @@ def _get_outflow_dv_targets_8_cases(thu_chi_val, loai_nv_val, don_vi_xl_val, ma_
     makh = _norm_ma_dv(ma_kh_val)
 
     targets = []
-    if tc == "CHI" and lnv == "Nội bộ":
+    if tc != "CHI":
+        return targets
+
+    if lnv == "Điều chuyển CN":
         if dvxl and dvxl != "990":
             targets.append((dvxl, "DON VI XL", "DON VI"))
-    elif tc == "CHI" and lnv == "Chi nhánh":
+    elif lnv == "Chi nhánh":
         if dvxl and dvxl != "990":
-            targets.append((dvxl, "DON VI XL", "DON VI"))
-        if makh:
-            targets.append((makh, "MA KH CCCD", "DON VI"))
-    elif tc == "CHI" and lnv in ["Cá Nhân", "NG"]:
-        if dvxl and dvxl != "990":
-            targets.append((dvxl, "DON VI XL", "DON VI"))
-    elif tc == "CHI" and lnv == "Tạm ứng":
-        if dvxl and dvxl != "990":
-            targets.append((dvxl, "DON VI XL", "DON VI"))
             targets.append((dvxl, "DON VI XL", "TRONG KHO"))
-    elif tc == "THU" and lnv == "Hoàn ứng":
         if makh:
             targets.append((makh, "MA KH CCCD", "DON VI"))
-    elif tc == "CHI" and lnv == "Điều chuyển CN":
+    elif lnv == "Nội bộ":
         if dvxl and dvxl != "990":
+            targets.append((dvxl, "DON VI XL", "TRONG KHO"))
             targets.append((dvxl, "DON VI XL", "DON VI"))
+    elif lnv == "Tạm ứng":
+        if dvxl and dvxl != "990":
+            targets.append((dvxl, "DON VI XL", "TRONG KHO"))
+            targets.append((dvxl, "DON VI XL", "DON VI"))
+    elif lnv in ["Cá Nhân", "NG"]:
+        if dvxl and dvxl != "990":
+            if _is_gdv_code(dvxl):
+                targets.append((dvxl, "DON VI XL", "DON VI"))
+            else:
+                targets.append((dvxl, "DON VI XL", "TRONG KHO"))
+                targets.append((dvxl, "DON VI XL", "DON VI"))
+
     return targets
 
 
@@ -837,7 +837,7 @@ def validate_chi_kha_dung(
     if _norm_ma_dv(dvxl) == "990":
         return False, "❌ Không hợp lệ: '990' là kho tổng (tổng hợp các kho con), không thể là DON VI XL."
 
-    if tc == "THU" and lnv in ["Chi nhánh", "NHNN"]:
+    if tc != "CHI":
         return True, ""
 
     if not os.path.exists(path_gl):
@@ -862,7 +862,13 @@ def validate_chi_kha_dung(
         active_map = tk_map if block_name == "TRONG KHO" else dv_map
 
         check_list = [(code_norm, raw_code, row_idx, f"{role_label} '{raw_code}'")]
-        if _is_under_990(code_norm) and _should_affect_990_and_tk(code_norm, block_name):
+        affects_990 = False
+        if _is_under_990(code_norm) and not _is_gdv_code(code_norm):
+            if lnv in ["Điều chuyển CN", "Tạm ứng", "Cá Nhân", "NG"] and block_name == "DON VI":
+                affects_990 = True
+            elif lnv in ["Tạm ứng", "Cá Nhân", "NG"] and block_name == "TRONG KHO":
+                affects_990 = True
+        if affects_990:
             check_list.append(("990", "990", idx_990, f"Kho tổng '990' (do '{raw_code}' trừ)"))
 
         for chk_norm, chk_raw, chk_row, chk_label in check_list:
@@ -897,7 +903,7 @@ def validate_chi_kha_dung(
 
 def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_seq=None, sheet_id_gl=None):
     """
-    Hạch toán vào sổ cái gl_tienmo trên CÁC DÒNG CÓ SẴN và đồng bộ lên Google Sheets.
+    Hạch toán vào sổ cái gl_tienmo theo đúng quy tắc 8 nghiệp vụ và đồng bộ lên Google Sheets.
     """
     if not os.path.exists(path_gl):
         return False, "File Sổ cái gl_tienmo không tồn tại!"
@@ -979,72 +985,90 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             cell_sum = ws.cell(row=target_row, column=sum_col_idx, value=new_sum)
             cell_sum.number_format = "#,##0"
 
-    def subtract_dv_with_990_rule(target_row, target_code, delta_dict):
-        apply_delta_block_wb(target_row, False, delta_dict, dv_map, 40)
-        if not _is_gdv_code(target_code) and _norm_ma_dv(target_code) != "990" and idx_990 is not None:
-            apply_delta_block_wb(idx_990, False, delta_dict, dv_map, 40)
+    dvxl_norm = _norm_ma_dv(don_vi_xl)
+    is_dvxl_gdv = _is_gdv_code(dvxl_norm)
+    is_dvxl_kho_con = dvxl_norm in HUB_CODES or (not is_dvxl_gdv and _is_under_990(dvxl_norm))
 
-    def subtract_tk_with_990_rule(target_row, target_code, delta_dict):
-        apply_delta_block_wb(target_row, False, delta_dict, tk_map, 21)
-        if _norm_ma_dv(target_code) != "990" and idx_990 is not None:
-            apply_delta_block_wb(idx_990, False, delta_dict, tk_map, 21)
-
-    if thu_chi == "THU" and loai_nv == "Chi nhánh":
-        apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
-        apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
-        if idx_makh is not None:
-            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
-
-    elif thu_chi == "THU" and loai_nv == "NHNN":
+    # 1. THU + NHNN: 990 và DON VI XL tăng cả 2 khối TRONG KHO và DON VI
+    if thu_chi == "THU" and loai_nv == "NHNN":
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_990, True, ccmg_data, dv_map, 40)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
+    # 2. THU + Chi nhánh: 990 và DON VI XL tăng khối TRONG KHO; MA KH CCCD tăng khối DON VI
+    elif thu_chi == "THU" and loai_nv == "Chi nhánh":
+        apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
+        apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
+
+    # 3. CHI + Điều chuyển CN: Giảm khối DON VI của DON VI XL (và 990 nếu không phải .GDV); tăng khối DON VI của MA KH CCCD
+    elif thu_chi == "CHI" and loai_nv == "Điều chuyển CN":
+        if idx_dvxl is None:
+            return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
+        apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
+        if not is_dvxl_gdv and idx_990 is not None:
+            apply_delta_block_wb(idx_990, False, ccmg_data, dv_map, 40)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
+
+    # 4. CHI + Chi nhánh: 990 và DON VI XL giảm khối TRONG KHO; MA KH CCCD giảm khối DON VI
+    elif thu_chi == "CHI" and loai_nv == "Chi nhánh":
+        if idx_dvxl is None:
+            return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
+        apply_delta_block_wb(idx_990, False, ccmg_data, tk_map, 21)
+        apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
+        if idx_makh is not None:
+            apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
+
+    # 5. CHI + Nội bộ: Bên chi DON VI XL giảm cả TRONG KHO và DON VI; bên nhận MA KH CCCD tăng cả TRONG KHO và DON VI (giữ nguyên 990)
     elif thu_chi == "CHI" and loai_nv == "Nội bộ":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        subtract_tk_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
-        subtract_dv_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
+        apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
+        apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, tk_map, 21)
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    elif thu_chi == "CHI" and loai_nv == "Chi nhánh":
-        if idx_dvxl is None:
-            return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        subtract_tk_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
-        if idx_makh is not None:
-            subtract_dv_with_990_rule(idx_makh, ma_kh, ccmg_data)
-
-    elif thu_chi == "CHI" and loai_nv in ["Cá Nhân", "NG"]:
-        if idx_dvxl is None:
-            return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        subtract_dv_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
-
+    # 6. CHI + Tạm ứng: 990 và DON VI XL giảm cả TRONG KHO và DON VI; MA KH CCCD tăng khối DON VI
     elif thu_chi == "CHI" and loai_nv == "Tạm ứng":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        subtract_dv_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
-        if not _is_gdv_code(don_vi_xl):
-            subtract_tk_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
+        apply_delta_block_wb(idx_990, False, ccmg_data, tk_map, 21)
+        apply_delta_block_wb(idx_990, False, ccmg_data, dv_map, 40)
+        apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
+        apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
+    # 7 & 8. CHI + Cá Nhân / NG:
+    # - Nếu DON VI XL là *.GDV: chỉ giảm DON VI XL khối DON VI
+    # - Nếu DON VI XL là kho 990.x: giảm cả 990 và DON VI XL cả 2 khối TRONG KHO và DON VI
+    elif thu_chi == "CHI" and loai_nv in ["Cá Nhân", "NG"]:
+        if idx_dvxl is None:
+            return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
+        if is_dvxl_gdv:
+            apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
+        elif is_dvxl_kho_con:
+            apply_delta_block_wb(idx_990, False, ccmg_data, tk_map, 21)
+            apply_delta_block_wb(idx_990, False, ccmg_data, dv_map, 40)
+            apply_delta_block_wb(idx_dvxl, False, ccmg_data, tk_map, 21)
+            apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
+        else:
+            apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
+
+    # THU + Hoàn ứng: 990 và DON VI XL tăng cả 2 khối TRONG KHO và DON VI; MA KH CCCD giảm khối DON VI
     elif thu_chi == "THU" and loai_nv == "Hoàn ứng":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        if idx_makh is not None:
-            apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
+        apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
+        apply_delta_block_wb(idx_990, True, ccmg_data, dv_map, 40)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
-
-    elif thu_chi == "CHI" and loai_nv == "Điều chuyển CN":
-        if idx_dvxl is None:
-            return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
-        subtract_dv_with_990_rule(idx_dvxl, don_vi_xl, ccmg_data)
         if idx_makh is not None:
-            apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
+            apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
 
     else:
         return False, f"Chưa hỗ trợ cặp nghiệp vụ THU CHI='{thu_chi}' và LOAI NV='{loai_nv}'."
@@ -2412,7 +2436,6 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                 if len(cn_ng_seqs) == 1 and not other_seqs:
                                     target_cn_ng_seq = cn_ng_seqs[0]
                                     st.session_state["xl_cn_seq"] = target_cn_ng_seq
-                                    r_init_cn = df_mgr[df_mgr["SO SEQ"] == target_cn_ng_seq].iloc[0]
                                     st.session_state[f"xl_loaihinh_{target_cn_ng_seq}"] = "Tiền mặt"
                                     for mg in DENOMINATIONS:
                                         st.session_state[f"xl_to_{target_cn_ng_seq}_{mg}"] = "0"
@@ -2471,7 +2494,6 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                         st.session_state["persistent_type"] = "error"
                                         st.rerun()
 
-                    # Form nhập tiền khách đem đến đổi / CK cho Cá Nhân & NG
                     if "xl_cn_seq" in st.session_state and st.session_state["xl_cn_seq"] is not None:
                         target_xl_seq = st.session_state["xl_cn_seq"]
                         row_xl_match = df_mgr[df_mgr["SO SEQ"] == target_xl_seq]
@@ -2563,7 +2585,6 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                             st.rerun()
                                         else:
                                             try:
-                                                # Trừ sổ cái theo đúng số tờ tại màn hình nhập mới (các cột 500000, 200000, ...)
                                                 ccmg_nhap_moi = _extract_row_ccmg(r_xl)
                                                 ok_ht, msg_ht = execute_hach_toan_kho(
                                                     path_gl,
@@ -2608,7 +2629,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                                     del st.session_state["xl_cn_seq"]
                                                     st.session_state["persistent_msg"] = (
                                                         f"🎉 Hoàn Thành GD thành công cho SEQ {target_xl_seq} ({loai_nv_xl}): "
-                                                        f"đã đối chiếu khớp số tiền và trừ kho theo số tờ nhập mới!"
+                                                        f"đã đối chiếu khớp số tiền và hạch toán kho thành công!"
                                                     )
                                                     st.session_state["persistent_type"] = "success"
                                                     st.rerun()
