@@ -627,8 +627,17 @@ def write_to_template(final_table, template_path, output_path, start_prev=None, 
 
 
 # ==============================================================================
-# 2. ĐỘNG CƠ PHÂN TÍCH HUB, THANH KHOẢN (THỪA/THIẾU), THU - CHI & XUẤT WORD AI
+# 2. ĐỘNG CƠ PHÂN TÍCH HUB ĐA CHIỀU (CÔNG BẰNG THEO ĐẶC THÙ NGHIỆP VỤ),
+#    THANH KHOẢN (THỪA/THIẾU), THU - CHI & XUẤT WORD AI
 # ==============================================================================
+
+COMMON_CORE_NV = {
+    "Tiếp quỹ đầu ngày",
+    "Tiếp quỹ trong ngày",
+    "Thu gom trong ngày",
+    "Thu gom cuối ngày",
+}
+
 
 def _calc_pct_change(curr_val, prev_val):
     curr_v = float(curr_val or 0.0)
@@ -676,10 +685,13 @@ def _classify_liquidity_status(net_curr, thu_curr, chi_curr):
 
 def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
     """
-    Phân tích toàn diện:
-    - Biến động các chỉ số từng Hub / Cơ sở (Lượt chuyến, PGD/Chi nhánh, Doanh số VND/USD, KM tuyến).
-    - Mức độ thừa / thiếu thanh khoản (Chênh lệch Thu - Chi, Tỷ lệ Thu/Chi, Chỉ số mất cân đối dòng tiền %).
-    - So sánh chéo giữa các Hub (Tỷ trọng, Độ lệch so với bình quân Hub, Hiệu suất chuyến/KM, Điểm đánh giá).
+    Phân tích toàn diện & công bằng giữa các Hub:
+    1. Tách bạch nhóm nghiệp vụ phổ biến (tương đồng giữa các Hub) và nghiệp vụ đặc thù
+       (các nghiệp vụ chỉ Cơ sở 1 hoặc thiểu số Hub thực hiện) để tránh đánh giá lệch.
+    2. Tính hiệu suất 2 lớp:
+       - Hiệu suất trên nghiệp vụ phổ biến (Apple-to-Apple: Tỷ VND/chuyến phổ biến, Điểm/chuyến phổ biến).
+       - Hiệu suất tổng hợp toàn bộ nghiệp vụ & Điểm điều chỉnh độ đa dạng/độ phức tạp nghiệp vụ.
+    3. Đánh giá mức độ thừa / thiếu thanh khoản (Chênh lệch Thu - Chi, Thu/Chi, Chỉ số lệch thanh khoản %).
     """
     if final_table is None or final_table.empty:
         return {
@@ -688,6 +700,8 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
             "df_bien_dong_nv": pd.DataFrame(),
             "center_metrics": {},
             "liquidity_highlights": {},
+            "common_nv_list": [],
+            "special_nv_list": [],
         }
 
     df = final_table.copy()
@@ -695,7 +709,7 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
         if col not in ["LoaiNghiepVu", "CoSo", "LoaiDoiTuong"]:
             df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
-    # 1. Tổng hợp chỉ số vận hành theo từng Hub / Cơ sở
+    # Lọc dữ liệu chi tiết từng nghiệp vụ ở cấp "Toàn bộ" đối tượng của từng Hub
     df_dv_base = df[
         (df["CoSo"] != "Toàn trung tâm")
         & (~df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"]))
@@ -708,6 +722,31 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
             & (~df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"]))
         ].copy()
 
+    # Phân loại tự động: Nghiệp vụ phổ biến vs Nghiệp vụ đặc thù dựa trên độ phủ thực tế tại các Hub
+    active_nv_rows = df_dv_base[
+        (df_dv_base["VND_ThanhTien_Kỳ Báo Cáo"] > 0)
+        | (df_dv_base["Tinh_Luot_Kỳ Báo Cáo"] > 0)
+        | (df_dv_base["VND_ThanhTien_Kỳ Trước"] > 0)
+        | (df_dv_base["Tinh_Luot_Kỳ Trước"] > 0)
+    ].copy()
+
+    nv_hub_coverage = (
+        active_nv_rows.groupby("LoaiNghiepVu")["CoSo"].nunique().to_dict()
+        if not active_nv_rows.empty
+        else {}
+    )
+
+    common_nv_set = set(COMMON_CORE_NV)
+    for nv_name, n_hubs in nv_hub_coverage.items():
+        if n_hubs >= 2 and "cơ sở khác" not in nv_name.lower():
+            common_nv_set.add(nv_name)
+
+    df_dv_base["Nhom_NghiepVu"] = np.where(
+        df_dv_base["LoaiNghiepVu"].isin(common_nv_set),
+        "Phổ biến",
+        "Đặc thù",
+    )
+
     agg_cols = [
         "Tinh_Luot_Kỳ Trước", "Tinh_Luot_Kỳ Báo Cáo",
         "Tinh_Phong_Kỳ Trước", "Tinh_Phong_Kỳ Báo Cáo",
@@ -719,6 +758,56 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
     ]
     existing_agg = {c: "sum" for c in agg_cols if c in df_dv_base.columns}
     df_don_vi = df_dv_base.groupby("CoSo", as_index=False).agg(existing_agg)
+
+    # Tổng hợp riêng nhóm Nghiệp vụ Phổ biến vs Đặc thù cho từng Hub
+    df_common_agg = (
+        df_dv_base[df_dv_base["Nhom_NghiepVu"] == "Phổ biến"]
+        .groupby("CoSo", as_index=False)
+        .agg({
+            "Tinh_Luot_Kỳ Báo Cáo": "sum",
+            "Tinh_Phong_Kỳ Báo Cáo": "sum",
+            "VND_ThanhTien_Kỳ Báo Cáo": "sum",
+            "Tinh_KM_Tuyen_Kỳ Báo Cáo": "sum",
+        })
+        .rename(columns={
+            "Tinh_Luot_Kỳ Báo Cáo": "Luot_PhoBien_KC",
+            "Tinh_Phong_Kỳ Báo Cáo": "Phong_PhoBien_KC",
+            "VND_ThanhTien_Kỳ Báo Cáo": "VND_PhoBien_KC",
+            "Tinh_KM_Tuyen_Kỳ Báo Cáo": "KM_PhoBien_KC",
+        })
+    )
+
+    df_special_agg = (
+        df_dv_base[df_dv_base["Nhom_NghiepVu"] == "Đặc thù"]
+        .groupby("CoSo", as_index=False)
+        .agg({
+            "Tinh_Luot_Kỳ Báo Cáo": "sum",
+            "Tinh_Phong_Kỳ Báo Cáo": "sum",
+            "VND_ThanhTien_Kỳ Báo Cáo": "sum",
+        })
+        .rename(columns={
+            "Tinh_Luot_Kỳ Báo Cáo": "Luot_DacThu_KC",
+            "Tinh_Phong_Kỳ Báo Cáo": "Phong_DacThu_KC",
+            "VND_ThanhTien_Kỳ Báo Cáo": "VND_DacThu_KC",
+        })
+    )
+
+    # Đếm số loại nghiệp vụ & liệt kê nghiệp vụ đặc thù phát sinh của từng Hub
+    nv_stats_rows = []
+    for cs in df_don_vi["CoSo"].unique():
+        sub_act = active_nv_rows[
+            (active_nv_rows["CoSo"] == cs)
+            & ((active_nv_rows["VND_ThanhTien_Kỳ Báo Cáo"] > 0) | (active_nv_rows["Tinh_Luot_Kỳ Báo Cáo"] > 0))
+        ]
+        nv_unique = sorted(sub_act["LoaiNghiepVu"].unique().tolist())
+        nv_spec_unique = [n for n in nv_unique if n not in common_nv_set]
+        nv_stats_rows.append({
+            "CoSo": cs,
+            "So_NghiepVu_KC": len(nv_unique),
+            "So_NV_DacThu_KC": len(nv_spec_unique),
+            "DanhSach_NV_DacThu": ", ".join(nv_spec_unique[:5]) if nv_spec_unique else "Không có",
+        })
+    df_nv_diversity = pd.DataFrame(nv_stats_rows)
 
     # 2. Phân tích Thu - Chi & mức độ thừa/thiếu thanh khoản theo từng Hub
     df_tc_raw = df[df["LoaiNghiepVu"].isin(["Tổng Thu", "Tổng Chi", "Tổng thu nội bộ", "Tổng chi nội bộ"])].copy()
@@ -781,13 +870,20 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
         np.where(~mask_unit, 100.0, 0.0),
     )
 
-    # 3. Ghép bảng tổng hợp & tính các chỉ tiêu so sánh chéo giữa các Hub
+    # 3. Ghép bảng tổng hợp & tính các chỉ tiêu so sánh chéo công bằng giữa các Hub
     df_unit_eval = pd.merge(
         df_don_vi,
         df_thu_chi[df_thu_chi["CoSo"] != "Toàn trung tâm"],
         on="CoSo",
         how="outer",
-    ).fillna(0.0)
+    )
+    df_unit_eval = pd.merge(df_unit_eval, df_common_agg, on="CoSo", how="left")
+    df_unit_eval = pd.merge(df_unit_eval, df_special_agg, on="CoSo", how="left")
+    df_unit_eval = pd.merge(df_unit_eval, df_nv_diversity, on="CoSo", how="left")
+
+    num_fill_cols = [c for c in df_unit_eval.columns if c not in ["CoSo", "TrangThai_ThuChi", "DanhSach_NV_DacThu"]]
+    df_unit_eval[num_fill_cols] = df_unit_eval[num_fill_cols].fillna(0.0)
+    df_unit_eval["DanhSach_NV_DacThu"] = df_unit_eval["DanhSach_NV_DacThu"].fillna("Không có")
 
     if not df_unit_eval.empty:
         tong_luot_units = max(df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"].sum(), 1.0)
@@ -797,6 +893,18 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
 
         df_unit_eval["TyTrong_Luot_Pct"] = df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"] / tong_luot_units * 100.0
         df_unit_eval["TyTrong_KM_Pct"] = df_unit_eval["Tinh_KM_Tuyen_Kỳ Báo Cáo"] / tong_km_units * 100.0
+
+        # Tỷ trọng nghiệp vụ đặc thù (cả theo doanh số và theo lượt)
+        df_unit_eval["TyTrong_VND_DacThu_Pct"] = np.where(
+            df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] > 0,
+            df_unit_eval["VND_DacThu_KC"] / df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] * 100.0,
+            0.0,
+        )
+        df_unit_eval["TyTrong_Luot_DacThu_Pct"] = np.where(
+            df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"] > 0,
+            df_unit_eval["Luot_DacThu_KC"] / df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"] * 100.0,
+            0.0,
+        )
 
         df_unit_eval["BienDong_Luot_Pct"] = df_unit_eval.apply(
             lambda r: _calc_pct_change(r.get("Tinh_Luot_Kỳ Báo Cáo", 0), r.get("Tinh_Luot_Kỳ Trước", 0)), axis=1
@@ -823,7 +931,7 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
             0.0,
         )
 
-        # Các chỉ số hiệu suất vận hành
+        # Hiệu suất lớp 1: Tổng hợp toàn bộ nghiệp vụ
         df_unit_eval["DoanhSo_MoiChuyen_Ty"] = np.where(
             df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"] > 0,
             (df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] / df_unit_eval["Tinh_Luot_Kỳ Báo Cáo"]) / 1e9,
@@ -845,24 +953,46 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
             0.0,
         )
 
-        max_vnd = max(df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"].max(), 1.0)
-        max_ds_chuyen = max(df_unit_eval["DoanhSo_MoiChuyen_Ty"].max(), 1.0)
-        max_diem_chuyen = max(df_unit_eval["Diem_MoiChuyen"].max(), 1.0)
-        max_abs_net = max(df_unit_eval["ChenhLech_ThuChi_KyBaoCao"].abs().max(), 1.0)
-
-        s_quymo = 35.0 * (df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] / max_vnd)
-        s_thuchi = (17.5 + 17.5 * (df_unit_eval["ChenhLech_ThuChi_KyBaoCao"] / max_abs_net)).clip(0.0, 35.0)
-        s_hieusuat = (
-            15.0 * (df_unit_eval["DoanhSo_MoiChuyen_Ty"] / max_ds_chuyen)
-            + 15.0 * (df_unit_eval["Diem_MoiChuyen"] / max_diem_chuyen)
+        # Hiệu suất lớp 2: Trên nhóm nghiệp vụ phổ biến (so sánh công bằng giữa các Hub)
+        df_unit_eval["DS_PhoBien_MoiChuyen_Ty"] = np.where(
+            df_unit_eval["Luot_PhoBien_KC"] > 0,
+            (df_unit_eval["VND_PhoBien_KC"] / df_unit_eval["Luot_PhoBien_KC"]) / 1e9,
+            df_unit_eval["DoanhSo_MoiChuyen_Ty"],
+        )
+        df_unit_eval["Diem_PhoBien_MoiChuyen"] = np.where(
+            df_unit_eval["Luot_PhoBien_KC"] > 0,
+            df_unit_eval["Phong_PhoBien_KC"] / df_unit_eval["Luot_PhoBien_KC"],
+            df_unit_eval["Diem_MoiChuyen"],
         )
 
-        df_unit_eval["Diem_ThongMinh"] = (s_quymo + s_thuchi + s_hieusuat).round(1)
+        # Chấm điểm tổng hợp có điều chỉnh độ đa dạng & phức tạp nghiệp vụ (100 điểm):
+        # 30đ Quy mô đóng góp + 25đ Cân đối thanh khoản + 25đ Hiệu suất nghiệp vụ phổ biến (công bằng) + 20đ Độ đa dạng & gánh vác nghiệp vụ đặc thù
+        max_vnd = max(df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"].max(), 1.0)
+        max_abs_net = max(df_unit_eval["ChenhLech_ThuChi_KyBaoCao"].abs().max(), 1.0)
+        max_ds_pb = max(df_unit_eval["DS_PhoBien_MoiChuyen_Ty"].max(), 1.0)
+        max_diem_pb = max(df_unit_eval["Diem_PhoBien_MoiChuyen"].max(), 1.0)
+        max_so_nv = max(df_unit_eval["So_NghiepVu_KC"].max(), 1.0)
+
+        s_quymo = 30.0 * (df_unit_eval["VND_ThanhTien_Kỳ Báo Cáo"] / max_vnd)
+        s_thuchi = (12.5 + 12.5 * (df_unit_eval["ChenhLech_ThuChi_KyBaoCao"] / max_abs_net)).clip(0.0, 25.0)
+        s_hieusuat_pb = (
+            15.0 * (df_unit_eval["DS_PhoBien_MoiChuyen_Ty"] / max_ds_pb)
+            + 10.0 * (df_unit_eval["Diem_PhoBien_MoiChuyen"] / max_diem_pb)
+        )
+        s_dadang_nv = (
+            12.0 * (df_unit_eval["So_NghiepVu_KC"] / max_so_nv)
+            + 8.0 * (df_unit_eval["TyTrong_VND_DacThu_Pct"].clip(0.0, 100.0) / 100.0)
+        )
+
+        df_unit_eval["Diem_ThongMinh"] = (s_quymo + s_thuchi + s_hieusuat_pb + s_dadang_nv).round(1)
         df_unit_eval = df_unit_eval.sort_values("Diem_ThongMinh", ascending=False).reset_index(drop=True)
         df_unit_eval["XepHang"] = df_unit_eval.index + 1
 
         def _nhan_xet_ngan(r):
-            notes = [str(r.get("TrangThai_ThuChi", ""))]
+            notes = [
+                f"{int(r['So_NghiepVu_KC'])} NV ({r['TyTrong_VND_DacThu_Pct']:.1f}% NV đặc thù)",
+                str(r.get("TrangThai_ThuChi", "")),
+            ]
             bd_chi = r.get("BienDong_Chi_Pct")
             bd_thu = r.get("BienDong_Thu_Pct")
             if bd_chi is not None and not np.isnan(bd_chi) and abs(bd_chi) >= 15:
@@ -905,6 +1035,9 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
         "VND_ThanhTien_Kỳ Trước": "sum",
         "VND_ThanhTien_Kỳ Báo Cáo": "sum",
     })
+    df_bien_dong_nv["Nhom_NghiepVu"] = np.where(
+        df_bien_dong_nv["LoaiNghiepVu"].isin(common_nv_set), "Phổ biến", "Đặc thù"
+    )
     df_bien_dong_nv["BienDong_Luot_Pct"] = df_bien_dong_nv.apply(
         lambda r: _calc_pct_change(r["Tinh_Luot_Kỳ Báo Cáo"], r["Tinh_Luot_Kỳ Trước"]), axis=1
     )
@@ -916,12 +1049,16 @@ def analyze_smart_report_data(final_table: pd.DataFrame) -> dict:
     center_row = df_thu_chi[df_thu_chi["CoSo"] == "Toàn trung tâm"]
     center_metrics = center_row.iloc[0].to_dict() if not center_row.empty else {}
 
+    special_nv_list = sorted([nv for nv in nv_hub_coverage.keys() if nv not in common_nv_set])
+
     return {
         "df_don_vi": df_unit_eval,
         "df_thu_chi": df_thu_chi,
         "df_bien_dong_nv": df_bien_dong_nv,
         "center_metrics": center_metrics,
         "liquidity_highlights": liquidity_highlights,
+        "common_nv_list": sorted(list(common_nv_set)),
+        "special_nv_list": special_nv_list,
     }
 
 
@@ -968,26 +1105,29 @@ def _generate_rule_based_narrative(analysis: dict, start_prev, end_prev, start_c
             f"Thu/Chi: {ratio_str}) -> {r['TrangThai_ThuChi']}."
         )
 
-    danh_gia_don_vi = []
+    danh_gia_don_vi = [
+        "• Phương pháp đánh giá công bằng 2 lớp: Tách riêng nhóm nghiệp vụ phổ biến (tương đồng giữa các Hub) và nhóm nghiệp vụ đặc thù (như NHNN, TCTD, thu/chi hộ, cơ sở khác...) để phản ánh đúng mức độ phức tạp của từng đơn vị."
+    ]
     if not df_u.empty:
         top1 = df_u.iloc[0]
         danh_gia_don_vi.append(
-            f"• Đơn vị dẫn đầu điểm đánh giá tổng hợp: {top1['CoSo']} ({top1['Diem_ThongMinh']}/100 điểm, Hạng #1), "
-            f"chiếm {top1['TyTrong_Thu_Pct']:.1f}% Thu, {top1['TyTrong_Chi_Pct']:.1f}% Chi, {top1['TyTrong_Luot_Pct']:.1f}% Lượt chuyến; "
-            f"doanh số bình quân {top1['DoanhSo_MoiChuyen_Ty']:.2f} tỷ VND/chuyến và {top1['DoanhSo_MoiKM_Ty']:.2f} tỷ VND/km."
+            f"• Đơn vị dẫn đầu điểm đánh giá tổng hợp điều chỉnh: {top1['CoSo']} ({top1['Diem_ThongMinh']}/100 điểm, Hạng #1), "
+            f"thực hiện {int(top1['So_NghiepVu_KC'])} loại nghiệp vụ (tỷ trọng NV đặc thù: {top1['TyTrong_VND_DacThu_Pct']:.1f}% doanh số), "
+            f"chiếm {top1['TyTrong_Thu_Pct']:.1f}% Thu, {top1['TyTrong_Chi_Pct']:.1f}% Chi và {top1['TyTrong_Luot_Pct']:.1f}% Lượt toàn Trung tâm."
         )
         for _, r in df_u.iterrows():
             danh_gia_don_vi.append(
-                f"• {r['CoSo']} (Hạng #{int(r['XepHang'])} - {r['Diem_ThongMinh']}đ): "
-                f"Lượt {_fmt_num(r['Tinh_Luot_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_Luot_Pct'])}, lệch TB Hub {_fmt_pct(r['Lech_TrungBinh_Luot_Pct'])}), "
-                f"Doanh số VND {_fmt_num(r['VND_ThanhTien_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_VND_Pct'])}, lệch TB Hub {_fmt_pct(r['Lech_TrungBinh_VND_Pct'])}), "
-                f"Hiệu suất {r['DoanhSo_MoiChuyen_Ty']:.2f} tỷ/chuyến | {r['KM_MoiChuyen']:.1f} km/chuyến | {r['DoanhSo_MoiKM_Ty']:.2f} tỷ/km."
+                f"• {r['CoSo']} (Hạng #{int(r['XepHang'])} - {r['Diem_ThongMinh']}đ | {int(r['So_NghiepVu_KC'])} NV, {r['TyTrong_VND_DacThu_Pct']:.1f}% NV đặc thù): "
+                f"Lượt {_fmt_num(r['Tinh_Luot_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_Luot_Pct'])}), "
+                f"Doanh số VND {_fmt_num(r['VND_ThanhTien_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_VND_Pct'])}), "
+                f"Hiệu suất tổng {r['DoanhSo_MoiChuyen_Ty']:.2f} tỷ/chuyến vs Nghiệp vụ phổ biến {r['DS_PhoBien_MoiChuyen_Ty']:.2f} tỷ/chuyến "
+                f"({r['Diem_PhoBien_MoiChuyen']:.2f} điểm/chuyến, {r['KM_MoiChuyen']:.1f} km/chuyến)."
             )
 
     de_xuat = [
         "1. Điều hòa thanh khoản liên Hub: Chuyển giao tiền mặt từ các Hub thừa thanh khoản sang các Hub thiếu hụt thanh khoản lớn trước khi thực hiện nộp/lĩnh NHNN để giảm chi phí vận chuyển.",
-        "2. Tối ưu định mức & lịch tiếp quỹ theo mức độ hụt thanh khoản: Với các Hub thiếu hụt thanh khoản cao hoặc Chi tăng đột biến, rà soát lại hạn mức tồn quỹ PGD và tần suất tiếp quỹ trong ngày.",
-        "3. Tối ưu hiệu suất tuyến & quãng đường (KM/chuyến, Tỷ VND/km): Đánh giá lại các Hub có tỷ lệ KM/chuyến cao nhưng doanh số/km thấp để gộp chuyến và giảm chi phí định mức vận chuyển.",
+        "2. Phân bổ nguồn lực & KPI theo cấu trúc nghiệp vụ: Với các đơn vị gánh nhiều nghiệp vụ đặc thù (như Cơ sở 1), cần tách định mức nhân sự và chỉ tiêu hiệu suất riêng cho nhóm nghiệp vụ đặc thù và nhóm tiếp quỹ/thu gom PGD.",
+        "3. Tối ưu hiệu suất tuyến & quãng đường (KM/chuyến, Tỷ VND/km): Đánh giá lại các Hub có tỷ lệ KM/chuyến cao hoặc số điểm/chuyến thấp trên nhóm nghiệp vụ phổ biến để gộp chuyến trong ngày.",
     ]
 
     return {
@@ -995,7 +1135,7 @@ def _generate_rule_based_narrative(analysis: dict, start_prev, end_prev, start_c
         "danh_gia_don_vi": "\n".join(danh_gia_don_vi),
         "phan_tich_thu_chi": "\n".join(lines_tc) if lines_tc else "Chưa có dữ liệu Thu - Chi chi tiết.",
         "de_xuat_dieu_hanh": "\n".join(de_xuat),
-        "nguon_phan_tich": "Hệ thống đánh giá định lượng thông minh (Rule-based Engine)",
+        "nguon_phan_tich": "Hệ thống đánh giá định lượng đa chiều (Rule-based Engine)",
     }
 
 
@@ -1023,6 +1163,8 @@ def generate_ai_executive_insights(analysis: dict, start_prev, end_prev, start_c
         payload_summary = {
             "ky_truoc": f"{start_prev.strftime('%d/%m/%Y')} - {end_prev.strftime('%d/%m/%Y')}",
             "ky_bao_cao": f"{start_curr.strftime('%d/%m/%Y')} - {end_curr.strftime('%d/%m/%Y')}",
+            "nghiep_vu_pho_bien_chung": analysis.get("common_nv_list", []),
+            "nghiep_vu_dac_thu_rieng": analysis.get("special_nv_list", []),
             "toan_trung_tam": {
                 "tong_thu_vnd": round(cm.get("Thu_KyBaoCao", 0.0)),
                 "bien_dong_thu_pct": round(cm.get("BienDong_Thu_Pct") or 0.0, 2),
@@ -1034,19 +1176,27 @@ def generate_ai_executive_insights(analysis: dict, start_prev, end_prev, start_c
             "chi_tiet_cac_hub": df_u[
                 [
                     "CoSo", "XepHang", "Diem_ThongMinh",
-                    "Tinh_Luot_Kỳ Trước", "Tinh_Luot_Kỳ Báo Cáo", "BienDong_Luot_Pct", "TyTrong_Luot_Pct", "Lech_TrungBinh_Luot_Pct",
+                    "So_NghiepVu_KC", "So_NV_DacThu_KC", "TyTrong_VND_DacThu_Pct", "TyTrong_Luot_DacThu_Pct", "DanhSach_NV_DacThu",
+                    "Tinh_Luot_Kỳ Trước", "Tinh_Luot_Kỳ Báo Cáo", "BienDong_Luot_Pct", "TyTrong_Luot_Pct",
                     "Thu_KyBaoCao", "BienDong_Thu_Pct", "TyTrong_Thu_Pct",
                     "Chi_KyBaoCao", "BienDong_Chi_Pct", "TyTrong_Chi_Pct",
                     "ChenhLech_ThuChi_KyBaoCao", "BienDong_ThanhKhoan_Abs", "TyLe_Thu_Chi", "ChiSo_LechThanhKhoan_Pct", "TrangThai_ThuChi",
-                    "DoanhSo_MoiChuyen_Ty", "Diem_MoiChuyen", "KM_MoiChuyen", "DoanhSo_MoiKM_Ty", "Lech_TrungBinh_VND_Pct"
+                    "DoanhSo_MoiChuyen_Ty", "DS_PhoBien_MoiChuyen_Ty", "Diem_MoiChuyen", "Diem_PhoBien_MoiChuyen",
+                    "KM_MoiChuyen", "DoanhSo_MoiKM_Ty", "Lech_TrungBinh_VND_Pct"
                 ]
             ].round(2).to_dict(orient="records") if not df_u.empty else [],
-            "top_nghiep_vu": df_nv.head(8).round(2).to_dict(orient="records") if not df_nv.empty else [],
+            "top_nghiep_vu": df_nv.head(10).round(2).to_dict(orient="records") if not df_nv.empty else [],
         }
 
         prompt = f"""
 Bạn là Chuyên gia Phân tích Quản trị Trung tâm Quản lý & Dịch vụ Kho quỹ ngân hàng.
-Dựa trên dữ liệu tổng hợp dưới đây (JSON), hãy viết nhận xét điều hành chi tiết, sắc bén, dùng số liệu thực tế bằng tiếng Việt chuẩn văn phong báo cáo ngân hàng.
+Dựa trên dữ liệu tổng hợp dưới đây (JSON), hãy viết nhận xét điều hành chi tiết, sắc bén, công bằng và khách quan bằng tiếng Việt chuẩn văn phong báo cáo ngân hàng.
+
+LƯU Ý QUAN TRỌNG VỀ TÍNH CÔNG BẰNG GIỮA CÁC HUB:
+- Các Hub không có cấu trúc nghiệp vụ giống hệt nhau: một số đơn vị (đặc biệt là Cơ sở 1) gánh nhiều nghiệp vụ đặc thù (như NHNN, TCTD, thu/chi hộ, cơ sở khác...) mà các cơ sở khác không có hoặc có rất ít.
+- Vì vậy, khi đánh giá hiệu suất giữa các Hub, BẮT BUỘC phải tách bạch và so sánh trên 2 lớp:
+  (1) Hiệu suất trên nhóm nghiệp vụ phổ biến/tương đồng (`DS_PhoBien_MoiChuyen_Ty`, `Diem_PhoBien_MoiChuyen`) để so sánh công bằng cùng mặt bằng;
+  (2) Khối lượng & mức độ phức tạp của nhóm nghiệp vụ đặc thù (`So_NghiepVu_KC`, `TyTrong_VND_DacThu_Pct`, `DanhSach_NV_DacThu`) để ghi nhận đúng vai trò đầu mối của đơn vị gánh nghiệp vụ đặc thù.
 
 Dữ liệu:
 {json.dumps(payload_summary, ensure_ascii=False)}
@@ -1054,9 +1204,9 @@ Dữ liệu:
 Yêu cầu trả về đúng định dạng JSON với 4 khóa sau (không bọc markdown ```json):
 {{
   "tong_quan": "Đoạn tổng quan biến động toàn Trung tâm và tình trạng thừa/thiếu thanh khoản chung giữa 2 kỳ (3-4 câu, nêu rõ con số Thu, Chi, chênh lệch ròng và % tăng/giảm).",
-  "danh_gia_don_vi": "Đánh giá so sánh chéo chi tiết giữa các Hub về quy mô, tỷ trọng Thu/Chi/Lượt, độ lệch so với trung bình Hub, biến động kỳ và hiệu suất (Tỷ VND/chuyến, Điểm/chuyến, KM/chuyến, Tỷ VND/km; trình bày dạng gạch đầu dòng • cho từng Hub).",
+  "danh_gia_don_vi": "Đánh giá so sánh chéo công bằng giữa các Hub: phân tích rõ cơ cấu nghiệp vụ (số lượng NV, tỷ trọng NV đặc thù), so sánh hiệu suất nghiệp vụ phổ biến (Tỷ/chuyến phổ biến, Điểm/chuyến phổ biến) và hiệu suất tổng thể (Tỷ/chuyến tổng, KM/chuyến, Tỷ/km), giải thích rõ sự khác biệt của Cơ sở 1 so với các cơ sở khác (trình bày dạng gạch đầu dòng • cho từng Hub).",
   "phan_tich_thu_chi": "Đánh giá sâu mức độ thừa hoặc thiếu thanh khoản của từng Hub (dựa trên Chênh lệch Thu - Chi, Tỷ lệ Thu/Chi, Chỉ số lệch thanh khoản % và biến động thanh khoản so với kỳ trước), chỉ rõ Hub thừa thanh khoản lớn nhất, Hub thiếu hụt thanh khoản lớn nhất và hướng điều hòa nội bộ.",
-  "de_xuat_dieu_hanh": "3 kiến nghị điều hành cụ thể về điều hòa thanh khoản liên Hub, kiểm soát đơn vị thiếu hụt thanh khoản/biến động mạnh và tối ưu hiệu suất tuyến/km (đánh số 1, 2, 3)."
+  "de_xuat_dieu_hanh": "3 kiến nghị điều hành cụ thể về điều hòa thanh khoản liên Hub, phân bổ nguồn lực/định mức riêng cho đơn vị gánh nghiệp vụ đặc thù và tối ưu hiệu suất tuyến/km (đánh số 1, 2, 3)."
 }}
 """
         client = genai.Client(api_key=resolved_key)
@@ -1073,7 +1223,7 @@ Yêu cầu trả về đúng định dạng JSON với 4 khóa sau (không bọc
             "danh_gia_don_vi": str(parsed.get("danh_gia_don_vi", fallback["danh_gia_don_vi"])).strip(),
             "phan_tich_thu_chi": str(parsed.get("phan_tich_thu_chi", fallback["phan_tich_thu_chi"])).strip(),
             "de_xuat_dieu_hanh": str(parsed.get("de_xuat_dieu_hanh", fallback["de_xuat_dieu_hanh"])).strip(),
-            "nguon_phan_tich": "Trợ lý AI Điều hành Kho quỹ (Gemini AI + Statistical Engine)",
+            "nguon_phan_tich": "Trợ lý AI Điều hành Kho quỹ (Gemini AI + Fair Multi-Hub Engine)",
         }
     except Exception:
         return fallback
@@ -1110,7 +1260,7 @@ def _style_word_table(table, headers, rows_data, right_align_cols=None):
         run = p.add_run(str(text))
         run.bold = True
         run.font.name = "Times New Roman"
-        run.font.size = Pt(9.0)
+        run.font.size = Pt(8.5)
         run.font.color.rgb = RGBColor(255, 255, 255)
 
     for r_idx, row_vals in enumerate(rows_data):
@@ -1136,7 +1286,7 @@ def _style_word_table(table, headers, rows_data, right_align_cols=None):
 
             run = p.add_run(str(val))
             run.font.name = "Times New Roman"
-            run.font.size = Pt(9.0)
+            run.font.size = Pt(8.5)
             if is_total_row or c_idx == 0:
                 run.bold = True
 
@@ -1162,10 +1312,10 @@ def export_smart_word_report(
     doc = Document()
 
     for section in doc.sections:
-        section.top_margin = Inches(0.65)
-        section.bottom_margin = Inches(0.65)
-        section.left_margin = Inches(0.65)
-        section.right_margin = Inches(0.65)
+        section.top_margin = Inches(0.6)
+        section.bottom_margin = Inches(0.6)
+        section.left_margin = Inches(0.6)
+        section.right_margin = Inches(0.6)
 
     normal_style = doc.styles["Normal"]
     normal_style.font.name = "Times New Roman"
@@ -1257,8 +1407,8 @@ def export_smart_word_report(
         tbl_tc = doc.add_table(rows=1, cols=len(tc_headers))
         _style_word_table(tbl_tc, tc_headers, tc_rows, right_align_cols={1, 2, 3, 4, 5, 6, 7})
 
-    # PHẦN III: SO SÁNH CHÉO CÁC CHỈ TIÊU & HIỆU SUẤT GIỮA CÁC HUB
-    _add_heading_1("III. SO SÁNH CHÉO CÁC CHỈ TIÊU & HIỆU SUẤT GIỮA CÁC HUB")
+    # PHẦN III: SO SÁNH CHÉO CÔNG BẰNG & HIỆU SUẤT GIỮA CÁC HUB
+    _add_heading_1("III. SO SÁNH CHÉO ĐA CHIỀU & HIỆU SUẤT THEO CƠ CẤU NGHIỆP VỤ CÁC HUB")
     _add_body(insights["danh_gia_don_vi"])
 
     df_u = analysis["df_don_vi"]
@@ -1266,11 +1416,11 @@ def export_smart_word_report(
         u_headers = [
             "Hạng",
             "Hub / Cơ sở",
-            "Lượt (BĐ | Lệch TB)",
-            "Tỷ trọng Thu/Chi/Lượt",
+            "Số NV (% Đặc thù)",
+            "Lượt (BĐ)",
             "Doanh số VND (BĐ)",
-            "Lệch TB VND",
-            "Tỷ/Chuyến",
+            "Tỷ/Chuyến (Tổng | Phổ biến)",
+            "Điểm/Chuyến (Tổng | PB)",
             "KM/Chuyến | Tỷ/KM",
             "Điểm ĐG",
         ]
@@ -1279,11 +1429,11 @@ def export_smart_word_report(
             u_rows.append([
                 f"#{int(r['XepHang'])}",
                 r["CoSo"],
-                f"{_fmt_num(r['Tinh_Luot_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_Luot_Pct'])} | {_fmt_pct(r['Lech_TrungBinh_Luot_Pct'])})",
-                f"{r['TyTrong_Thu_Pct']:.1f}% / {r['TyTrong_Chi_Pct']:.1f}% / {r['TyTrong_Luot_Pct']:.1f}%",
+                f"{int(r['So_NghiepVu_KC'])} NV ({r['TyTrong_VND_DacThu_Pct']:.1f}%)",
+                f"{_fmt_num(r['Tinh_Luot_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_Luot_Pct'])})",
                 f"{_fmt_num(r['VND_ThanhTien_Kỳ Báo Cáo'])} ({_fmt_pct(r['BienDong_VND_Pct'])})",
-                _fmt_pct(r["Lech_TrungBinh_VND_Pct"]),
-                f"{r['DoanhSo_MoiChuyen_Ty']:.2f}",
+                f"{r['DoanhSo_MoiChuyen_Ty']:.2f} | {r['DS_PhoBien_MoiChuyen_Ty']:.2f}",
+                f"{r['Diem_MoiChuyen']:.2f} | {r['Diem_PhoBien_MoiChuyen']:.2f}",
                 f"{r['KM_MoiChuyen']:.1f} km | {r['DoanhSo_MoiKM_Ty']:.2f}",
                 f"{r['Diem_ThongMinh']:.1f}",
             ])
@@ -1292,14 +1442,14 @@ def export_smart_word_report(
 
     # PHẦN IV: BIẾN ĐỘNG THEO NGHIỆP VỤ TRỌNG YẾU
     _add_heading_1("IV. BIẾN ĐỘNG THEO NHÓM NGHIỆP VỤ TRỌNG YẾU")
-    df_nv = analysis["df_bien_dong_nv"].head(12)
+    df_nv = analysis["df_bien_dong_nv"].head(14)
     if not df_nv.empty:
         nv_headers = [
             "Loại nghiệp vụ",
+            "Phân nhóm",
             "Lượt Kỳ Trước",
             "Lượt Kỳ BC",
             "BĐ Lượt",
-            "Doanh số VND Kỳ Trước",
             "Doanh số VND Kỳ BC",
             "BĐ Doanh số",
         ]
@@ -1307,15 +1457,15 @@ def export_smart_word_report(
         for _, r in df_nv.iterrows():
             nv_rows.append([
                 r["LoaiNghiepVu"],
+                r.get("Nhom_NghiepVu", ""),
                 _fmt_num(r["Tinh_Luot_Kỳ Trước"]),
                 _fmt_num(r["Tinh_Luot_Kỳ Báo Cáo"]),
                 _fmt_pct(r["BienDong_Luot_Pct"]),
-                _fmt_num(r["VND_ThanhTien_Kỳ Trước"]),
                 _fmt_num(r["VND_ThanhTien_Kỳ Báo Cáo"]),
                 _fmt_pct(r["BienDong_VND_Pct"]),
             ])
         tbl_nv = doc.add_table(rows=1, cols=len(nv_headers))
-        _style_word_table(tbl_nv, nv_headers, nv_rows, right_align_cols={1, 2, 3, 4, 5, 6})
+        _style_word_table(tbl_nv, nv_headers, nv_rows, right_align_cols={2, 3, 4, 5, 6})
 
     # PHẦN V: KIẾN NGHỊ & GIẢI PHÁP ĐIỀU HÀNH
     _add_heading_1("V. KIẾN NGHỊ & ĐỀ XUẤT GIẢI PHÁP ĐIỀU HÀNH")
