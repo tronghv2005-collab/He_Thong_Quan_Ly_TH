@@ -124,6 +124,90 @@ ALL_DATA_SOURCE_FILES = sorted(
 )
 
 
+# ==================== CẦU NỐI ĐỌC / GHI GOOGLE SHEETS (4 FILE) ====================
+GSHEET_SECRET_MAP = {
+    "ds_giaodichtienmoi": "SHEET_ID_ds_gdtm",
+    "ds+giaodichtienmoi": "SHEET_ID_ds_gdtm",
+    "ds_gdtm": "SHEET_ID_ds_gdtm",
+    "gl_tienmo": "SHEET_ID_TIENMO",
+    "ds_loi": "SHEET_ID_DS_LOI",
+    "ds_dangkynoplinh": "SHEET_ID_DANGKYNOPLINH",
+}
+
+_ORIG_READ_EXCEL = pd.read_excel
+_ORIG_TO_EXCEL = pd.DataFrame.to_excel
+_GSHEET_BRIDGE_INSTALLED = False
+
+
+@st.cache_resource
+def _get_gsheet_client():
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive",
+    ]
+    creds = Credentials.from_service_account_info(
+        dict(st.secrets["gcp_service_account"]), scopes=scopes
+    )
+    return gspread.authorize(creds)
+
+
+def _resolve_gsheet_secret_key(path_or_buf):
+    if not isinstance(path_or_buf, (str, os.PathLike)):
+        return None
+    stem = os.path.splitext(os.path.basename(str(path_or_buf)))[0].strip().lower()
+    key = GSHEET_SECRET_MAP.get(stem)
+    if key and key in st.secrets:
+        return key
+    if stem in ("ds_giaodichtienmoi", "ds+giaodichtienmoi", "ds_gdtm") and "SHEET_ID_GIAODICHTIENMOI" in st.secrets:
+        return "SHEET_ID_GIAODICHTIENMOI"
+    return None
+
+
+def _gs_read_excel(io, sheet_name=0, *args, **kwargs):
+    secret_key = _resolve_gsheet_secret_key(io)
+    if not secret_key:
+        return _ORIG_READ_EXCEL(io, sheet_name=sheet_name, *args, **kwargs)
+
+    sh = _get_gsheet_client().open_by_key(st.secrets[secret_key])
+    ws = sh.worksheet(sheet_name) if isinstance(sheet_name, str) else sh.sheet1
+    values = ws.get_all_values()
+    if not values:
+        return pd.DataFrame()
+    return pd.DataFrame(values[1:], columns=values[0])
+
+
+def _gs_to_excel(self, excel_writer, sheet_name="Sheet1", index=True, *args, **kwargs):
+    secret_key = _resolve_gsheet_secret_key(excel_writer)
+    if not secret_key:
+        return _ORIG_TO_EXCEL(self, excel_writer, sheet_name=sheet_name, index=index, *args, **kwargs)
+
+    sh = _get_gsheet_client().open_by_key(st.secrets[secret_key])
+    ws = sh.worksheet(sheet_name) if isinstance(sheet_name, str) else sh.sheet1
+
+    df_out = self.reset_index() if index else self.copy()
+    df_clean = df_out.fillna("").astype(str)
+    ws.clear()
+    ws.update(values=[df_clean.columns.tolist()] + df_clean.values.tolist(), range_name="A1")
+
+
+def install_gsheet_excel_bridge():
+    global _GSHEET_BRIDGE_INSTALLED
+    if _GSHEET_BRIDGE_INSTALLED:
+        return
+    try:
+        if "gcp_service_account" not in st.secrets:
+            return
+    except Exception:
+        return
+
+    pd.read_excel = _gs_read_excel
+    pd.DataFrame.to_excel = _gs_to_excel
+    _GSHEET_BRIDGE_INSTALLED = True
+
+
 def get_session_upload_dir():
     if "upload_session_id" not in st.session_state:
         st.session_state.upload_session_id = uuid.uuid4().hex[:12]
@@ -501,6 +585,8 @@ def check_login_system(base_dir):
 if not check_login_system(BASE_DIR):
     st.stop()
 
+install_gsheet_excel_bridge()
+
 st.set_page_config(page_title="Hệ Thống Báo Cáo Trung Tâm Tiếp Quỹ & NHNN", page_icon="📊", layout="wide")
 
 st.markdown("""
@@ -618,6 +704,12 @@ elif report_type == "Báo Cáo Tổng Hợp (Tiếp Quỹ & Thu Gom)":
 
     st.info("ℹ️ **Lưu ý:** Quá trình xử lý file dữ liệu lớn (như `Ds_TiepQuyThuGom.xlsx` > 150 MB) có thể mất từ vài giây đến vài phút. Hệ thống sẽ tự động thông báo tiến trình.")
 
+    use_ai_word = st.checkbox(
+        "🤖 Bật phân tích điều hành chuyên sâu bằng Gemini AI trong báo cáo Word",
+        value=True,
+        key="chk_use_ai_word_report",
+    )
+
     if st.button("⚡ Chạy và Xem Báo Cáo Tổng Hợp", type="primary"):
         if bc is None:
             st.error("❌ Không tìm thấy module `BC_th.py`.")
@@ -654,11 +746,25 @@ elif report_type == "Báo Cáo Tổng Hợp (Tiếp Quỹ & Thu Gom)":
                         except TypeError:
                             bc.write_to_template(final_table, PATH_TEMPLATE, path_output_excel)
 
-                    st.write("📝 Đang lập báo cáo phân tích và đánh giá dạng Word (.docx)...")
+                    st.write("📝 Đang lập báo cáo phân tích biến động, so sánh Hub, thanh khoản & AI dạng Word (.docx)...")
                     path_output_word = None
+                    smart_word_res = None
                     ten_file_word = f"Danh_Gia_Hoat_Dong_{thang_nam_str}.docx"
-                    if bc_word:
-                        path_output_word = os.path.join(OUTPUT_DIR, ten_file_word)
+                    candidate_word_path = os.path.join(OUTPUT_DIR, ten_file_word)
+
+                    if hasattr(bc, "export_smart_word_report"):
+                        smart_word_res = bc.export_smart_word_report(
+                            final_table=final_table,
+                            output_docx_path=candidate_word_path,
+                            start_prev=start_prev,
+                            end_prev=end_prev,
+                            start_curr=start_curr,
+                            end_curr=end_curr,
+                            use_ai=use_ai_word,
+                        )
+                        path_output_word = smart_word_res.get("docx_path")
+                    elif bc_word:
+                        path_output_word = candidate_word_path
                         bc_word.tao_bao_cao_word_danh_gia(final_table, start_prev, end_prev, start_curr, end_curr, path_output_word)
 
                     status.update(label="🎉 Hoàn thành xử lý toàn bộ báo cáo!", state="complete", expanded=False)
@@ -670,6 +776,33 @@ elif report_type == "Báo Cáo Tổng Hợp (Tiếp Quỹ & Thu Gom)":
             st.markdown("---")
             st.subheader("📋 BẢNG TỔNG HỢP HOẠT ĐỘNG CÁC PHÒNG NGÂN QUỸ")
             st.dataframe(format_thousands_table(final_table, round_unit=True), use_container_width=True)
+
+            if smart_word_res:
+                st.markdown("---")
+                st.subheader("🤖 PHÂN TÍCH ĐIỀU HÀNH, SO SÁNH HUB & THANH KHOẢN THU - CHI")
+                st.caption(f"Nguồn phân tích: {smart_word_res['insights']['nguon_phan_tich']}")
+                st.info(smart_word_res["insights"]["tong_quan"])
+
+                tab_tk, tab_hub, tab_nx = st.tabs([
+                    "⚖️ Thanh khoản & Thu - Chi các Hub",
+                    "🏆 So sánh chéo & Xếp hạng Hub",
+                    "💡 Nhận xét & Kiến nghị điều hành",
+                ])
+                with tab_tk:
+                    df_tc_disp = smart_word_res["analysis"].get("df_thu_chi", pd.DataFrame())
+                    if not df_tc_disp.empty:
+                        st.dataframe(format_thousands_table(df_tc_disp, round_unit=False), use_container_width=True)
+                with tab_hub:
+                    df_u_disp = smart_word_res["analysis"].get("df_don_vi", pd.DataFrame())
+                    if not df_u_disp.empty:
+                        st.dataframe(format_thousands_table(df_u_disp, round_unit=False), use_container_width=True)
+                with tab_nx:
+                    st.markdown("**1. Đánh giá mức độ thừa / thiếu thanh khoản các Hub:**")
+                    st.write(smart_word_res["insights"]["phan_tich_thu_chi"])
+                    st.markdown("**2. So sánh hiệu suất & biến động giữa các Hub:**")
+                    st.write(smart_word_res["insights"]["danh_gia_don_vi"])
+                    st.markdown("**3. Đề xuất giải pháp điều hành:**")
+                    st.write(smart_word_res["insights"]["de_xuat_dieu_hanh"])
 
             st.markdown("---")
             st.subheader("📥 KẾT QUẢ XUẤT FILE BÁO CÁO")
