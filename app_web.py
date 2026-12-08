@@ -1043,6 +1043,11 @@ elif report_type == "Báo Cáo KPI Cán Bộ":
 elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
     st.subheader("🛠️ QUẢN TRỊ HỆ THỐNG - QUẢN LÝ TÀI KHOẢN & CẤP LẠI MẬT KHẨU")
 
+    # Hiển thị thông báo trạng thái thành công sau khi rerun
+    if st.session_state.get("admin_status_msg"):
+        st.success(st.session_state["admin_status_msg"])
+        st.session_state["admin_status_msg"] = None
+
     param_dir = os.path.join(BASE_DIR, "parameters")
     path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
     path_recovery = os.path.join(param_dir, "admin_recovery.key")
@@ -1081,6 +1086,8 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                 cur_ten = str(cur_row_match.iloc[0]['TenNV']).strip() if not cur_row_match.empty else ""
                 cur_coso = str(cur_row_match.iloc[0]['CoSo']).strip() if not cur_row_match.empty else ""
                 cur_quyen = str(cur_row_match.iloc[0]['NhomQuyen']).strip().upper() if not cur_row_match.empty else "NV"
+                if cur_quyen == "LD_HUB":
+                    cur_quyen = "LĐ_HUB"
                 cur_donvi = str(cur_row_match.iloc[0]['DonVi']).strip() if not cur_row_match.empty else ""
 
                 st.caption(f"Đang chọn: **{selected_edit_nv} - {cur_ten}**")
@@ -1089,11 +1096,13 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                 if cur_coso and cur_coso not in coso_choices:
                     coso_choices = [cur_coso] + coso_choices
 
+                existing_roles = {
+                    ("LĐ_HUB" if r.strip().upper() == "LD_HUB" else r.strip().upper())
+                    for r in df_cb['NhomQuyen'].dropna().astype(str).tolist()
+                    if r.strip()
+                }
                 role_choices = sorted(
-                    list(
-                        {"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "LĐCN", "LĐTT", "KSV", "NV"}
-                        | {r.strip().upper() for r in df_cb['NhomQuyen'].dropna().astype(str).tolist() if r.strip()}
-                    )
+                    list({"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "LĐCN", "LĐTT", "KSV", "NV"} | existing_roles)
                 )
                 if cur_quyen and cur_quyen not in role_choices:
                     role_choices = [cur_quyen] + role_choices
@@ -1140,8 +1149,8 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                                 new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
                             new_log.to_excel(log_path, index=False)
 
-                            st.success(
-                                f"🎉 Đã cập nhật thông tin cho **{selected_edit_nv} - {cur_ten}** "
+                            st.session_state["admin_status_msg"] = (
+                                f"🎉 Đã cập nhật thông tin thành công cho **{selected_edit_nv} - {cur_ten}** "
                                 f"(`CoSo`: **{final_coso or '—'}**, `NhomQuyen`: **{final_quyen or '—'}**, `DonVi`: **{final_donvi or '—'}**)."
                             )
                             st.rerun()
@@ -1192,7 +1201,10 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                                 new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
                             new_log.to_excel(log_path, index=False)
 
-                            st.success(f"🎉 Đã reset mật khẩu cho **{nv_only_labels.get(selected_nv, selected_nv)}** thành `{new_default_pass}` (bắt buộc đổi khi đăng nhập lại).")
+                            st.session_state["admin_status_msg"] = (
+                                f"🎉 Đã reset mật khẩu thành công cho **{nv_only_labels.get(selected_nv, selected_nv)}** "
+                                f"thành `{new_default_pass}` (bắt buộc đổi khi đăng nhập lại)."
+                            )
                             st.rerun()
 
             # Cột 2: Đổi mật khẩu Admin & Cập nhật Mã khôi phục hệ thống
@@ -1229,7 +1241,8 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                                 new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
                             new_log.to_excel(log_path, index=False)
 
-                            st.success("🎉 Đã cập nhật mật khẩu Admin thành công!")
+                            st.session_state["admin_status_msg"] = "🎉 Đã cập nhật mật khẩu Admin thành công!"
+                            st.rerun()
 
             # Hiển thị lịch sử cấp lại mật khẩu (Audit Log)
             if os.path.exists(log_path):
