@@ -4,6 +4,7 @@ import numpy as np
 from datetime import datetime, date
 import os
 import re
+import html as html_lib
 import tempfile
 import openpyxl
 from io import BytesIO
@@ -685,7 +686,7 @@ def get_list_accounts_from_coso(path_coso):
 
 
 def get_canbo_info(param_dir, current_user):
-    info = {"coso": "", "donvi": ""}
+    info = {"ma_nv": "", "ten_nv": "", "coso": "", "donvi": ""}
     path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
     if not os.path.exists(path_canbo):
         return info
@@ -693,17 +694,46 @@ def get_canbo_info(param_dir, current_user):
         df_cb = pd.read_excel(path_canbo)
         df_cb.columns = [str(c).strip() for c in df_cb.columns]
 
+        col_ma = next(
+            (c for c in df_cb.columns if c.lower() in ["manv", "ma_nv", "ma cb", "macb", "mã cb", "mã cán bộ", "ma can bo"]),
+            None,
+        )
+        col_ten = next(
+            (c for c in df_cb.columns if c.lower() in ["tennv", "ten_nv", "ten cb", "tencb", "tên cb", "tên cán bộ", "ten can bo", "ho ten", "họ tên"]),
+            None,
+        )
         col_coso = next((c for c in df_cb.columns if c.lower() == "coso"), None)
         col_donvi = next(
             (c for c in df_cb.columns if c.lower() in ["donvi", "don_vi", "đơn vị", "ma_don_vi", "madonvi"]),
             None,
         )
 
-        u_clean = str(current_user).strip().lower()
+        u_raw = str(current_user or "").strip()
+        u_clean = u_raw.lower()
+        u_code_part = u_raw.split(" - ")[0].strip().lower() if " - " in u_raw else u_clean
+
         for _, row in df_cb.iterrows():
-            ma_val = str(row.get("MaNV", "")).strip().lower()
-            ten_val = str(row.get("TenNV", "")).strip().lower()
-            if u_clean == ma_val or u_clean == ten_val or (u_clean and u_clean in ten_val) or (ten_val and ten_val in u_clean):
+            ma_val = str(row.get(col_ma, "")).strip() if col_ma else ""
+            ten_val = str(row.get(col_ten, "")).strip() if col_ten else ""
+            ma_low = ma_val.lower() if ma_val.lower() != "nan" else ""
+            ten_low = ten_val.lower() if ten_val.lower() != "nan" else ""
+
+            matched = False
+            if u_clean and (
+                u_clean == ma_low
+                or u_clean == ten_low
+                or (u_code_part and u_code_part == ma_low)
+                or (u_low_check := (ma_low and ten_low and f"{ma_low} - {ten_low}" == u_clean))
+                or (ten_low and u_clean in ten_low)
+                or (u_clean and ten_low and ten_low in u_clean)
+            ):
+                matched = True
+
+            if matched:
+                if ma_val and ma_val.lower() != "nan":
+                    info["ma_nv"] = ma_val
+                if ten_val and ten_val.lower() != "nan":
+                    info["ten_nv"] = ten_val
                 if col_coso:
                     c_val = str(row.get(col_coso, "")).strip()
                     if c_val and c_val.lower() != "nan":
@@ -716,6 +746,80 @@ def get_canbo_info(param_dir, current_user):
     except Exception:
         pass
     return info
+
+
+def _format_actor_with_code(current_user, param_dir=None, canbo_info=None):
+    """
+    Trả về chuỗi định dạng 'MãCB - TênCB' để lưu vào Ds_giaodichtienmoi.
+    Nếu không tìm thấy mã trong Thamso_canbo.xlsx thì giữ nguyên current_user.
+    """
+    u_str = "" if current_user is None else str(current_user).strip()
+    if not u_str or u_str.lower() == "nan":
+        return ""
+
+    info = canbo_info if isinstance(canbo_info, dict) else {}
+    if (not info.get("ma_nv") or not info.get("ten_nv")) and param_dir:
+        fetched = get_canbo_info(param_dir, u_str)
+        info = {
+            "ma_nv": info.get("ma_nv") or fetched.get("ma_nv", ""),
+            "ten_nv": info.get("ten_nv") or fetched.get("ten_nv", ""),
+        }
+
+    ma_nv = str(info.get("ma_nv") or "").strip()
+    ten_nv = str(info.get("ten_nv") or "").strip()
+
+    if ma_nv and ten_nv:
+        if ma_nv.lower() in u_str.lower() and ten_nv.lower() in u_str.lower():
+            return u_str
+        return f"{ma_nv} - {ten_nv}"
+    if ma_nv:
+        if ma_nv.lower() == u_str.lower():
+            return f"{ma_nv} - {u_str}"
+        if u_str.lower().startswith(f"{ma_nv.lower()} -"):
+            return u_str
+        return f"{ma_nv} - {u_str}"
+    return u_str
+
+
+def _render_ng_info_card(ten_nv, ban_tt, dien_giai, title_prefix="🧾 Thông Tin NG"):
+    """
+    Hiển thị khối Thông tin NG ở đầu màn hình phê duyệt chia 2 dòng:
+    - Dòng 1: Tên NV và Ban/TT
+    - Dòng 2: Diễn Giải (hiển thị đầy đủ, xuống dòng rõ ràng, dễ đọc)
+    """
+    t_nv = str(ten_nv or "").strip()
+    b_tt = str(ban_tt or "").strip()
+    d_giai = str(dien_giai or "").strip()
+
+    if not any([t_nv, b_tt, d_giai]):
+        return
+
+    safe_nv = html_lib.escape(t_nv or "—")
+    safe_ban = html_lib.escape(b_tt or "—")
+    safe_dg = html_lib.escape(d_giai or "—")
+
+    st.markdown(
+        f"""
+        <div class="ng-review-card">
+            <div class="ng-review-title">{html_lib.escape(title_prefix)}</div>
+            <div class="ng-review-row-1">
+                <div class="ng-review-field">
+                    <span class="ng-review-label">👤 Tên NV:</span>
+                    <span class="ng-review-val">{safe_nv}</span>
+                </div>
+                <div class="ng-review-field">
+                    <span class="ng-review-label">🏛️ Ban/TT:</span>
+                    <span class="ng-review-val">{safe_ban}</span>
+                </div>
+            </div>
+            <div class="ng-review-row-2">
+                <span class="ng-review-label">📝 Diễn Giải:</span>
+                <div class="ng-review-dg-box">{safe_dg}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def _resolve_user_don_vi_xl(current_user, role_upper, canbo_info):
@@ -1612,6 +1716,57 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                 margin: 10px 0;
                 font-size: 0.9rem;
             }
+            .ng-review-card {
+                background: #fffbeb;
+                border: 1px solid #fcd34d;
+                border-left: 5px solid #d97706;
+                border-radius: 10px;
+                padding: 12px 16px;
+                margin: 8px 0 14px 0;
+                box-shadow: 0 2px 6px rgba(217, 119, 6, 0.08);
+            }
+            .ng-review-title {
+                font-size: 0.95rem;
+                font-weight: 700;
+                color: #92400e;
+                margin-bottom: 8px;
+            }
+            .ng-review-row-1 {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 12px 24px;
+                margin-bottom: 8px;
+                padding-bottom: 8px;
+                border-bottom: 1px dashed #fcd34d;
+            }
+            .ng-review-field {
+                flex: 1 1 220px;
+                font-size: 0.94rem;
+                line-height: 1.45;
+            }
+            .ng-review-label {
+                font-weight: 700;
+                color: #78350f;
+            }
+            .ng-review-val {
+                color: #111827;
+                font-weight: 600;
+            }
+            .ng-review-row-2 {
+                font-size: 0.94rem;
+            }
+            .ng-review-dg-box {
+                margin-top: 5px;
+                background: #ffffff;
+                border: 1px solid #fde68a;
+                border-radius: 8px;
+                padding: 10px 12px;
+                color: #111827;
+                font-size: 0.96rem;
+                line-height: 1.55;
+                white-space: pre-wrap;
+                word-break: break-word;
+            }
             div.stButton > button:first-child {
                 border-radius: 8px;
                 font-weight: 600;
@@ -1629,6 +1784,12 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                 }
                 .app-header-title {
                     font-size: 1.02rem;
+                }
+                .ng-review-card {
+                    padding: 10px 12px;
+                }
+                .ng-review-field {
+                    flex: 1 1 100%;
                 }
                 .stRadio > div[role="radiogroup"] {
                     display: flex !important;
@@ -1707,6 +1868,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
     is_ld_hub = role_upper == "LĐ_HUB"
 
     canbo_info = get_canbo_info(param_dir, current_user)
+    actor_display = _format_actor_with_code(current_user, param_dir=param_dir, canbo_info=canbo_info)
     assigned_coso_ld_hub = canbo_info.get("coso", "") if is_ld_hub else ""
     user_don_vi_xl = _resolve_user_don_vi_xl(current_user, role_upper, canbo_info)
 
@@ -1779,7 +1941,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
         <div class="app-header-banner">
             <div class="app-header-title">🏦 QUẢN LÝ QUỸ TIỀN MỚI & HẠCH TOÁN KHO</div>
             <div class="app-header-meta">
-                <span>👤 Cán bộ: <strong>{current_user}</strong></span>
+                <span>👤 Cán bộ: <strong>{actor_display}</strong></span>
                 <span class="role-pill">🏷️ {user_role}</span>
             </div>
         </div>
@@ -1852,7 +2014,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
         html_nop_kho = _build_nop_kho_a4_html(
             ngay_lam_viec=nk_data.get("ngay_lam_viec", date.today()),
             don_vi_xl_label=nk_data.get("don_vi_xl", ""),
-            nguoi_lap=nk_data.get("nguoi_lap", str(current_user)),
+            nguoi_lap=nk_data.get("nguoi_lap", actor_display),
             so_to_nop_map=nk_data.get("so_to_nop_map", {}),
             thanh_tien_map=nk_data.get("thanh_tien_map", {}),
             tong_tien=nk_data.get("tong_tien", 0),
@@ -2241,7 +2403,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                 "NGAY HIEU LUC": ngay_hieu_luc.strftime("%Y-%m-%d"),
                                 "THU CHI": thu_chi,
                                 "TRANG THAI": "Chờ Phê Duyệt",
-                                "GDV TM": str(current_user),
+                                "GDV TM": actor_display,
                                 "NGUOI XL": "",
                                 "NGUOI PHE DUYET": "",
                                 "TONG THANH TIEN": float(tong_thanh_tien),
@@ -2398,7 +2560,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         st.session_state["nop_kho_print_data"] = {
                             "ngay_lam_viec": ngay_nk_tab,
                             "don_vi_xl": selected_don_vi_xl,
-                            "nguoi_lap": str(current_user),
+                            "nguoi_lap": actor_display,
                             "so_to_nop_map": nk_to_map,
                             "thanh_tien_map": nk_tt_map,
                             "tong_tien": nk_tong_tien,
@@ -2441,7 +2603,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     df_cho_filtered = df_cho
                 elif is_ld_hub:
                     if not assigned_coso_ld_hub:
-                        st.error(f"❌ Không tìm thấy giá trị `CoSo` trong file `Thamso_canbo.xlsx` cho tài khoản '{current_user}'!")
+                        st.error(f"❌ Không tìm thấy giá trị `CoSo` trong file `Thamso_canbo.xlsx` cho tài khoản '{actor_display}'!")
                         df_cho_filtered = pd.DataFrame(columns=df_cho.columns)
                     else:
                         base_c = _detect_base_code(assigned_coso_ld_hub)
@@ -2539,6 +2701,26 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     selected_rows_app = edited_list_app[edited_list_app["Chọn"] == True]
                     selected_seqs_app = selected_rows_app["SO SEQ"].tolist()
 
+                    active_ng_row = None
+                    if len(selected_seqs_app) == 1:
+                        cand_rows = df_app[df_app["SO SEQ"] == selected_seqs_app[0]]
+                        if not cand_rows.empty:
+                            r_cand = cand_rows.iloc[0]
+                            if str(r_cand.get("LOAI NV", "")).strip() == "NG" or any(
+                                str(r_cand.get(c, "")).strip() not in ("", "nan", "None")
+                                for c in ["TEN NV", "BAN TT", "DIEN GIAI"]
+                                if c in r_cand.index
+                            ):
+                                active_ng_row = r_cand
+
+                    if active_ng_row is not None:
+                        _render_ng_info_card(
+                            ten_nv=active_ng_row.get("TEN NV", ""),
+                            ban_tt=active_ng_row.get("BAN TT", ""),
+                            dien_giai=active_ng_row.get("DIEN GIAI", ""),
+                            title_prefix=f"🧾 Thông Tin NG — SEQ {active_ng_row.get('SO SEQ', '')}",
+                        )
+
                     if selected_seqs_app:
                         sel_src_df = df_cho_view_src[df_cho_view_src["SO SEQ"].isin(selected_seqs_app)]
                         sel_sum_amt = pd.to_numeric(sel_src_df.get("TONG THANH TIEN", 0), errors="coerce").fillna(0).sum()
@@ -2587,7 +2769,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                         df_app["TRANG THAI"] = df_app["TRANG THAI"].astype(str)
                                         df_app["NGUOI PHE DUYET"] = df_app["NGUOI PHE DUYET"].astype(str)
                                         df_app.loc[df_app["SO SEQ"].isin(valid_approve_seqs), "TRANG THAI"] = "Duyệt"
-                                        df_app.loc[df_app["SO SEQ"].isin(valid_approve_seqs), "NGUOI PHE DUYET"] = str(current_user)
+                                        df_app.loc[df_app["SO SEQ"].isin(valid_approve_seqs), "NGUOI PHE DUYET"] = actor_display
                                         save_ds_gdtm(df_app, path_ds, sheet_id_ds=sheet_id_ds)
 
                                     if blocked_msgs:
@@ -2643,7 +2825,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                     df_app["TRANG THAI"] = df_app["TRANG THAI"].astype(str)
                                     df_app["NGUOI PHE DUYET"] = df_app["NGUOI PHE DUYET"].astype(str)
                                     df_app.loc[df_app["SO SEQ"].isin(selected_seqs_app), "TRANG THAI"] = "Từ Chối Phê Duyệt"
-                                    df_app.loc[df_app["SO SEQ"].isin(selected_seqs_app), "NGUOI PHE DUYET"] = str(current_user)
+                                    df_app.loc[df_app["SO SEQ"].isin(selected_seqs_app), "NGUOI PHE DUYET"] = actor_display
                                     save_ds_gdtm(df_app, path_ds, sheet_id_ds=sheet_id_ds)
                                     st.session_state["persistent_msg"] = f"⚠️ Đã từ chối {len(selected_seqs_app)} giao dịch."
                                     st.session_state["persistent_type"] = "warning"
@@ -2664,6 +2846,12 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                 st.caption(
                                     f"Mã SEQ: **`{target_seq}`** | KH: **`{r_val['TEN KH']}`** | "
                                     f"Thu/Chi: **`{r_val.get('THU CHI', '')}`** | Kho XL: **`{r_val.get('DON VI XL', '')}`**"
+                                )
+                                _render_ng_info_card(
+                                    ten_nv=r_val.get("TEN NV", ""),
+                                    ban_tt=r_val.get("BAN TT", ""),
+                                    dien_giai=r_val.get("DIEN GIAI", ""),
+                                    title_prefix=f"🧾 Thông Tin NG — SEQ {target_seq}",
                                 )
 
                                 edit_mg_cols = st.columns(5)
@@ -2736,7 +2924,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
 
                                                 df_app.loc[df_app["SO SEQ"] == target_seq, "TONG THANH TIEN"] = float(new_total_val)
                                                 df_app.loc[df_app["SO SEQ"] == target_seq, "TRANG THAI"] = "Duyệt"
-                                                df_app.loc[df_app["SO SEQ"] == target_seq, "NGUOI PHE DUYET"] = str(current_user)
+                                                df_app.loc[df_app["SO SEQ"] == target_seq, "NGUOI PHE DUYET"] = actor_display
                                                 save_ds_gdtm(df_app, path_ds, sheet_id_ds=sheet_id_ds)
 
                                                 del st.session_state["sua_seq_dang_chon_ld"]
@@ -2927,7 +3115,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                                     )
                                                     if success:
                                                         df_mgr.loc[df_mgr["SO SEQ"] == seq, "TRANG THAI"] = "XL"
-                                                        df_mgr.loc[df_mgr["SO SEQ"] == seq, "NGUOI XL"] = str(current_user)
+                                                        df_mgr.loc[df_mgr["SO SEQ"] == seq, "NGUOI XL"] = actor_display
                                                         count_success += 1
                                                     else:
                                                         err_messages.append(f"SEQ {seq}: {msg}")
@@ -3064,7 +3252,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
 
                                                     df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "LOAI GD"] = loai_hinh
                                                     df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "TRANG THAI"] = "XL"
-                                                    df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "NGUOI XL"] = str(current_user)
+                                                    df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "NGUOI XL"] = actor_display
                                                     df_mgr.loc[df_mgr["SO SEQ"] == target_xl_seq, "TONG THU"] = float(so_tien_doi_thuc_te)
 
                                                     for mg in DENOMINATIONS:
