@@ -419,6 +419,9 @@ def _normalize_canbo_df_for_admin(df_cb):
     elif not col_quyen:
         df_out["NhomQuyen"] = "NV"
 
+    if "TrangThai" not in df_out.columns:
+        df_out["TrangThai"] = True
+
     for col in ["MaNV", "TenNV", "CoSo", "NhomQuyen", "DonVi"]:
         if col in df_out.columns:
             df_out[col] = df_out[col].fillna("").astype(str).apply(
@@ -1065,6 +1068,193 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
             all_ma_nv, all_nv_labels = _build_canbo_lookup(df_cb, exclude_admin=False)
             nv_only_ma, nv_only_labels = _build_canbo_lookup(df_cb, exclude_admin=True)
 
+            coso_choices = _get_coso_suggestions(param_dir)
+            existing_roles = {
+                ("LĐ_HUB" if r.strip().upper() == "LD_HUB" else r.strip().upper())
+                for r in df_cb['NhomQuyen'].dropna().astype(str).tolist()
+                if r.strip()
+            }
+            role_choices = sorted(
+                list({"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "THỦ KHO", "LĐCN", "LĐTT", "KSV", "NV"} | existing_roles)
+            )
+
+            # ==================== THÊM NHÂN VIÊN MỚI VÀO THAMSO_CANBO ====================
+            st.markdown("---")
+            st.markdown("#### ➕ Thêm nhân viên mới vào danh sách (`Thamso_canbo.xlsx`)")
+            with st.container(border=True):
+                with st.form("admin_add_canbo_form", clear_on_submit=False):
+                    add_r1_c1, add_r1_c2, add_r1_c3 = st.columns(3)
+                    with add_r1_c1:
+                        new_manv = st.text_input(
+                            "🆔 Mã cán bộ (`MaNV`) *",
+                            value="",
+                            placeholder="VD: 154123",
+                        )
+                    with add_r1_c2:
+                        new_tennv = st.text_input(
+                            "👤 Họ tên cán bộ (`TenNV`) *",
+                            value="",
+                            placeholder="VD: Nguyễn Văn C",
+                        )
+                    with add_r1_c3:
+                        default_nv_idx = role_choices.index("NV") if "NV" in role_choices else 0
+                        add_sel_quyen = st.selectbox(
+                            "🏷️ Nhóm quyền (`NhomQuyen`)",
+                            role_choices,
+                            index=default_nv_idx,
+                        )
+                        add_custom_quyen = st.text_input(
+                            "Hoặc nhập tay `NhomQuyen` (nếu có):",
+                            value="",
+                            placeholder="VD: THỦ KHO, NV, KSV, LĐ_HUB...",
+                        )
+
+                    add_r2_c1, add_r2_c2, add_r2_c3, add_r2_c4 = st.columns(4)
+                    with add_r2_c1:
+                        add_coso_preset = st.selectbox(
+                            "🏢 Chọn nhanh Cơ sở (`CoSo`):",
+                            ["-- Nhập/để trống --"] + coso_choices,
+                            index=0,
+                        )
+                        add_coso_text = st.text_input(
+                            "Giá trị `CoSo`:",
+                            value="",
+                            placeholder="VD: Cơ sở 1 hoặc 990.1",
+                        )
+                    with add_r2_c2:
+                        add_donvi_text = st.text_input(
+                            "🏬 Đơn vị (`DonVi`):",
+                            value="",
+                            placeholder="VD: 990.1.GDV hoặc 990.1",
+                        )
+                    with add_r2_c3:
+                        add_init_pass = st.text_input(
+                            "🔑 Mật khẩu khởi tạo:",
+                            value="00",
+                        )
+                    with add_r2_c4:
+                        st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
+                        add_force_first_login = st.checkbox(
+                            "Bắt đổi mật khẩu lần đầu (`TrangThai = True`)",
+                            value=True,
+                        )
+
+                    add_note = st.text_input(
+                        "📝 Ghi chú phát sinh:",
+                        value="Bổ sung nhân viên mới vào Thamso_canbo",
+                    )
+
+                    submit_add_cb = st.form_submit_button(
+                        "➕ Thêm Nhân Viên Vào Danh Sách",
+                        type="primary",
+                        use_container_width=True,
+                    )
+
+                    if submit_add_cb:
+                        clean_manv = str(new_manv or "").strip()
+                        clean_tennv = str(new_tennv or "").strip()
+                        final_add_coso = (
+                            add_coso_preset
+                            if add_coso_preset != "-- Nhập/để trống --"
+                            else str(add_coso_text or "").strip()
+                        )
+                        if not final_add_coso and str(add_coso_text or "").strip():
+                            final_add_coso = str(add_coso_text or "").strip()
+
+                        final_add_quyen = (
+                            str(add_custom_quyen or "").strip().upper()
+                            if str(add_custom_quyen or "").strip()
+                            else str(add_sel_quyen or "NV").strip().upper()
+                        )
+                        if final_add_quyen == "LD_HUB":
+                            final_add_quyen = "LĐ_HUB"
+                        elif final_add_quyen == "THU KHO":
+                            final_add_quyen = "THỦ KHO"
+
+                        final_add_donvi = str(add_donvi_text or "").strip()
+                        clean_init_pass = str(add_init_pass or "").strip()
+
+                        existing_manvs = {
+                            str(m).strip().lower()
+                            for m in df_cb['MaNV'].dropna().astype(str).tolist()
+                            if str(m).strip()
+                        }
+
+                        if not clean_manv:
+                            st.error("❌ Mã cán bộ (`MaNV`) không được để trống!")
+                        elif clean_manv.lower() in existing_manvs:
+                            st.error(f"❌ Mã cán bộ `{clean_manv}` đã tồn tại trong `Thamso_canbo.xlsx`! Vui lòng kiểm tra hoặc dùng phần Cập nhật thông tin.")
+                        elif not clean_tennv:
+                            st.error("❌ Họ tên cán bộ (`TenNV`) không được để trống!")
+                        elif not clean_init_pass:
+                            st.error("❌ Mật khẩu khởi tạo không được để trống!")
+                        else:
+                            df_save_cb = df_cb_raw.copy()
+                            df_save_cb.columns = [str(c).strip() for c in df_save_cb.columns]
+
+                            new_record = {}
+                            for col in df_save_cb.columns:
+                                col_l = col.lower().replace("_", "").replace(" ", "")
+                                if col_l == "manv":
+                                    new_record[col] = clean_manv
+                                elif col_l in ["tennv", "tencb", "tencanbo", "hoten"]:
+                                    new_record[col] = clean_tennv
+                                elif col_l == "matkhau":
+                                    new_record[col] = str(hash_password(clean_init_pass))
+                                elif col_l == "trangthai":
+                                    new_record[col] = bool(add_force_first_login)
+                                elif col_l == "nhomquyen":
+                                    new_record[col] = final_add_quyen
+                                elif col_l == "coso":
+                                    new_record[col] = final_add_coso
+                                elif col_l in ["donvi", "madonvi"]:
+                                    new_record[col] = final_add_donvi
+                                else:
+                                    new_record[col] = ""
+
+                            for req_col, req_val in [
+                                ("MaNV", clean_manv),
+                                ("TenNV", clean_tennv),
+                                ("MatKhau", str(hash_password(clean_init_pass))),
+                                ("TrangThai", bool(add_force_first_login)),
+                                ("NhomQuyen", final_add_quyen),
+                                ("CoSo", final_add_coso),
+                                ("DonVi", final_add_donvi),
+                            ]:
+                                if req_col not in new_record:
+                                    new_record[req_col] = req_val
+
+                            df_save_cb = pd.concat([df_save_cb, pd.DataFrame([new_record])], ignore_index=True)
+                            if "MaNV" in df_save_cb.columns:
+                                df_save_cb["MaNV"] = df_save_cb["MaNV"].fillna("").astype(str).str.strip()
+                            if "MatKhau" in df_save_cb.columns:
+                                df_save_cb["MatKhau"] = df_save_cb["MatKhau"].fillna("").astype(str).str.strip()
+                            if "TrangThai" in df_save_cb.columns:
+                                df_save_cb["TrangThai"] = df_save_cb["TrangThai"].fillna(True).astype(bool)
+
+                            df_save_cb.to_excel(path_canbo, index=False)
+
+                            new_log = pd.DataFrame([{
+                                "ThoiGian": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "NguoiThucHien": st.session_state.get('current_manv', 'admin'),
+                                "TaiKhoanDuocReset": clean_manv,
+                                "GhiChu": (
+                                    f"Thêm NV mới: {clean_tennv} | NhomQuyen='{final_add_quyen}', "
+                                    f"CoSo='{final_add_coso}', DonVi='{final_add_donvi}', "
+                                    f"TrangThai={bool(add_force_first_login)} | {str(add_note or '').strip()}"
+                                )
+                            }])
+                            if os.path.exists(log_path):
+                                new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
+                            new_log.to_excel(log_path, index=False)
+
+                            st.session_state["admin_status_msg"] = (
+                                f"🎉 Đã thêm nhân viên mới **{clean_manv} - {clean_tennv}** vào `Thamso_canbo.xlsx` "
+                                f"(`NhomQuyen`: **{final_add_quyen}**, `CoSo`: **{final_add_coso or '—'}**, "
+                                f"`DonVi`: **{final_add_donvi or '—'}**)."
+                            )
+                            st.rerun()
+
             st.markdown("---")
             st.markdown("#### 🧩 Cập nhật thông tin cán bộ (`CoSo`, `NhomQuyen`, `DonVi`)")
             with st.container(border=True):
@@ -1088,37 +1278,32 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                 cur_quyen = str(cur_row_match.iloc[0]['NhomQuyen']).strip().upper() if not cur_row_match.empty else "NV"
                 if cur_quyen == "LD_HUB":
                     cur_quyen = "LĐ_HUB"
+                elif cur_quyen == "THU KHO":
+                    cur_quyen = "THỦ KHO"
                 cur_donvi = str(cur_row_match.iloc[0]['DonVi']).strip() if not cur_row_match.empty else ""
 
                 st.caption(f"Đang chọn: **{selected_edit_nv} - {cur_ten}**")
 
-                coso_choices = _get_coso_suggestions(param_dir)
-                if cur_coso and cur_coso not in coso_choices:
-                    coso_choices = [cur_coso] + coso_choices
+                edit_coso_choices = list(coso_choices)
+                if cur_coso and cur_coso not in edit_coso_choices:
+                    edit_coso_choices = [cur_coso] + edit_coso_choices
 
-                existing_roles = {
-                    ("LĐ_HUB" if r.strip().upper() == "LD_HUB" else r.strip().upper())
-                    for r in df_cb['NhomQuyen'].dropna().astype(str).tolist()
-                    if r.strip()
-                }
-                role_choices = sorted(
-                    list({"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "LĐCN", "LĐTT", "KSV", "NV"} | existing_roles)
-                )
-                if cur_quyen and cur_quyen not in role_choices:
-                    role_choices = [cur_quyen] + role_choices
+                edit_role_choices = list(role_choices)
+                if cur_quyen and cur_quyen not in edit_role_choices:
+                    edit_role_choices = [cur_quyen] + edit_role_choices
 
                 with st.form("admin_update_canbo_info_form"):
                     u_c1, u_c2, u_c3 = st.columns(3)
                     with u_c1:
                         sel_coso_preset = st.selectbox(
                             "Chọn nhanh Cơ sở (`CoSo`):",
-                            ["-- Nhập/giữ giá trị tùy chỉnh --"] + coso_choices,
+                            ["-- Nhập/giữ giá trị tùy chỉnh --"] + edit_coso_choices,
                             index=0,
                         )
                         new_coso_text = st.text_input("Giá trị `CoSo` áp dụng:", value=cur_coso)
                     with u_c2:
-                        default_role_idx = role_choices.index(cur_quyen) if cur_quyen in role_choices else 0
-                        sel_quyen = st.selectbox("Nhóm quyền (`NhomQuyen`):", role_choices, index=default_role_idx)
+                        default_role_idx = edit_role_choices.index(cur_quyen) if cur_quyen in edit_role_choices else 0
+                        sel_quyen = st.selectbox("Nhóm quyền (`NhomQuyen`):", edit_role_choices, index=default_role_idx)
                         custom_quyen = st.text_input("Hoặc nhập tay `NhomQuyen` (nếu cần):", value="")
                     with u_c3:
                         new_donvi_text = st.text_input("Đơn vị (`DonVi`, vd: 990.1 / 990.1.GDV):", value=cur_donvi)
@@ -1130,6 +1315,10 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                         if not final_coso:
                             final_coso = new_coso_text.strip()
                         final_quyen = custom_quyen.strip().upper() if custom_quyen.strip() else str(sel_quyen).strip().upper()
+                        if final_quyen == "LD_HUB":
+                            final_quyen = "LĐ_HUB"
+                        elif final_quyen == "THU KHO":
+                            final_quyen = "THỦ KHO"
                         final_donvi = new_donvi_text.strip()
 
                         idx_u = df_cb[df_cb['MaNV'].astype(str).str.strip() == str(selected_edit_nv).strip()].index
