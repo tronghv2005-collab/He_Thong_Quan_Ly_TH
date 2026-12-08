@@ -380,6 +380,103 @@ def format_thousands_table(df_in, round_unit=True):
     return df_fmt
 
 
+# ==================== HỖ TRỢ CẬP NHẬT & TÌM KIẾM CÁN BỘ ====================
+def _normalize_canbo_df_for_admin(df_cb):
+    df_out = df_cb.copy()
+    df_out.columns = [str(c).strip() for c in df_out.columns]
+
+    if "TenNV" not in df_out.columns:
+        col_ten = next(
+            (c for c in df_out.columns if "ten" in c.lower().replace("_", "") or "tên" in c.lower().replace("_", "")),
+            None,
+        )
+        df_out["TenNV"] = df_out[col_ten] if col_ten else df_out.get("MaNV", "")
+
+    col_donvi = next(
+        (c for c in df_out.columns if c.lower().replace("_", "").replace(" ", "") in ["donvi", "đơnvị", "madonvi"]),
+        None,
+    )
+    if col_donvi and col_donvi != "DonVi":
+        df_out.rename(columns={col_donvi: "DonVi"}, inplace=True)
+    elif not col_donvi:
+        df_out["DonVi"] = ""
+
+    col_coso = next(
+        (c for c in df_out.columns if c.lower().replace("_", "").replace(" ", "") in ["coso", "cơsở"]),
+        None,
+    )
+    if col_coso and col_coso != "CoSo":
+        df_out.rename(columns={col_coso: "CoSo"}, inplace=True)
+    elif not col_coso:
+        df_out["CoSo"] = ""
+
+    col_quyen = next(
+        (c for c in df_out.columns if c.lower().replace("_", "").replace(" ", "") in ["nhomquyen", "quyen", "quyền"]),
+        None,
+    )
+    if col_quyen and col_quyen != "NhomQuyen":
+        df_out.rename(columns={col_quyen: "NhomQuyen"}, inplace=True)
+    elif not col_quyen:
+        df_out["NhomQuyen"] = "NV"
+
+    for col in ["MaNV", "TenNV", "CoSo", "NhomQuyen", "DonVi"]:
+        if col in df_out.columns:
+            df_out[col] = df_out[col].fillna("").astype(str).apply(
+                lambda x: "" if x.strip().lower() in ["nan", "none", "nat"] else x.strip()
+            )
+
+    return df_out
+
+
+def _get_coso_suggestions(param_dir):
+    suggestions = ["990.1", "990.3", "990.5", "990.6", "990.7", "Cơ sở 1", "Cơ sở 2", "Toàn trung tâm"]
+    path_coso = os.path.join(param_dir, "Thamso_coso.xlsx")
+    if os.path.exists(path_coso):
+        try:
+            df_cs = pd.read_excel(path_coso)
+            df_cs.columns = [str(c).strip() for c in df_cs.columns]
+            col_kho = next((c for c in df_cs.columns if "kho" in c.lower()), None)
+            if col_kho:
+                for val in df_cs[col_kho].dropna().astype(str).tolist():
+                    s_v = val.strip()
+                    if s_v and s_v not in suggestions:
+                        suggestions.append(s_v)
+        except Exception:
+            pass
+    return suggestions
+
+
+def _build_canbo_lookup(df_cb, exclude_admin=False):
+    ma_list = []
+    label_map = {}
+    for _, row in df_cb.iterrows():
+        ma = str(row.get("MaNV", "")).strip()
+        if not ma:
+            continue
+        if exclude_admin and ma.lower() == "admin":
+            continue
+        ten = str(row.get("TenNV", "")).strip()
+        quyen = str(row.get("NhomQuyen", "")).strip()
+        donvi = str(row.get("DonVi", "")).strip()
+        meta_parts = [p for p in [quyen, donvi] if p]
+        meta_str = f" ({' | '.join(meta_parts)})" if meta_parts else ""
+        disp = f"{ma} - {ten}{meta_str}" if ten and ten != ma else f"{ma}{meta_str}"
+        ma_list.append(ma)
+        label_map[ma] = disp
+    return ma_list, label_map
+
+
+def _filter_ma_by_keyword(ma_list, label_map, keyword):
+    kw = str(keyword or "").strip().lower()
+    if not kw:
+        return ma_list
+    filtered = [
+        m for m in ma_list
+        if kw in m.lower() or kw in str(label_map.get(m, "")).lower()
+    ]
+    return filtered if filtered else ma_list
+
+
 # ==================== HỆ THỐNG XÁC THỰC & BẢO MẬT ĐĂNG NHẬP ====================
 def hash_password(password):
     return hashlib.sha256(str(password).encode('utf-8')).hexdigest()
@@ -395,9 +492,9 @@ def check_login_system(base_dir):
     if not os.path.exists(path_canbo):
         try:
             df_init_cb = pd.DataFrame([
-                {'MaNV': 'admin', 'MatKhau': hash_password('admin123'), 'TrangThai': False, 'TenNV': 'Quản trị viên Hệ thống', 'NhomQuyen': 'ADMIN', 'CoSo': 'Toàn trung tâm'},
-                {'MaNV': '97474', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '97474 - Nguyễn Văn A', 'NhomQuyen': 'KSV', 'CoSo': 'Cơ sở 1'},
-                {'MaNV': '67890', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '67890 - Trần Thị B', 'NhomQuyen': 'NV', 'CoSo': 'Cơ sở 2'}
+                {'MaNV': 'admin', 'MatKhau': hash_password('admin123'), 'TrangThai': False, 'TenNV': 'Quản trị viên Hệ thống', 'NhomQuyen': 'ADMIN', 'CoSo': 'Toàn trung tâm', 'DonVi': '990'},
+                {'MaNV': '97474', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '97474 - Nguyễn Văn A', 'NhomQuyen': 'KSV', 'CoSo': 'Cơ sở 1', 'DonVi': '990.1.GDV'},
+                {'MaNV': '67890', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '67890 - Trần Thị B', 'NhomQuyen': 'NV', 'CoSo': 'Cơ sở 2', 'DonVi': '990.3.GDV'}
             ])
             df_init_cb['MaNV'] = df_init_cb['MaNV'].astype(str)
             df_init_cb['MatKhau'] = df_init_cb['MatKhau'].astype(str)
@@ -953,9 +1050,101 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
 
     if os.path.exists(path_canbo):
         try:
-            df_cb = pd.read_excel(path_canbo, dtype={'MaNV': str})
+            df_cb_raw = pd.read_excel(path_canbo, dtype={'MaNV': str})
+            df_cb = _normalize_canbo_df_for_admin(df_cb_raw)
+
             st.write("📋 **Danh sách cán bộ hiện tại trong hệ thống:**")
-            st.dataframe(df_cb[['MaNV', 'TenNV', 'NhomQuyen', 'CoSo', 'TrangThai']], use_container_width=True)
+            view_cols = [c for c in ['MaNV', 'TenNV', 'NhomQuyen', 'CoSo', 'DonVi', 'TrangThai'] if c in df_cb.columns]
+            st.dataframe(df_cb[view_cols], use_container_width=True)
+
+            all_ma_nv, all_nv_labels = _build_canbo_lookup(df_cb, exclude_admin=False)
+            nv_only_ma, nv_only_labels = _build_canbo_lookup(df_cb, exclude_admin=True)
+
+            st.markdown("---")
+            st.markdown("#### 🧩 Cập nhật thông tin cán bộ (`CoSo`, `NhomQuyen`, `DonVi`)")
+            with st.container(border=True):
+                search_info_kw = st.text_input(
+                    "🔍 Tìm cán bộ theo Mã NV hoặc Tên NV (để cập nhật thông tin):",
+                    value="",
+                    placeholder="Nhập mã NV (vd: 97474) hoặc tên nhân viên...",
+                    key="admin_search_info_nv",
+                )
+                filtered_info_ma = _filter_ma_by_keyword(all_ma_nv, all_nv_labels, search_info_kw)
+                selected_edit_nv = st.selectbox(
+                    "Chọn cán bộ cần cập nhật thông tin:",
+                    filtered_info_ma,
+                    format_func=lambda x: all_nv_labels.get(x, x),
+                    key="admin_edit_info_nv",
+                )
+
+                cur_row_match = df_cb[df_cb['MaNV'].astype(str).str.strip() == str(selected_edit_nv).strip()]
+                cur_ten = str(cur_row_match.iloc[0]['TenNV']).strip() if not cur_row_match.empty else ""
+                cur_coso = str(cur_row_match.iloc[0]['CoSo']).strip() if not cur_row_match.empty else ""
+                cur_quyen = str(cur_row_match.iloc[0]['NhomQuyen']).strip().upper() if not cur_row_match.empty else "NV"
+                cur_donvi = str(cur_row_match.iloc[0]['DonVi']).strip() if not cur_row_match.empty else ""
+
+                st.caption(f"Đang chọn: **{selected_edit_nv} - {cur_ten}**")
+
+                coso_choices = _get_coso_suggestions(param_dir)
+                if cur_coso and cur_coso not in coso_choices:
+                    coso_choices = [cur_coso] + coso_choices
+
+                role_choices = sorted(
+                    list(
+                        {"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "LĐCN", "LĐTT", "KSV", "NV"}
+                        | {r.strip().upper() for r in df_cb['NhomQuyen'].dropna().astype(str).tolist() if r.strip()}
+                    )
+                )
+                if cur_quyen and cur_quyen not in role_choices:
+                    role_choices = [cur_quyen] + role_choices
+
+                with st.form("admin_update_canbo_info_form"):
+                    u_c1, u_c2, u_c3 = st.columns(3)
+                    with u_c1:
+                        sel_coso_preset = st.selectbox(
+                            "Chọn nhanh Cơ sở (`CoSo`):",
+                            ["-- Nhập/giữ giá trị tùy chỉnh --"] + coso_choices,
+                            index=0,
+                        )
+                        new_coso_text = st.text_input("Giá trị `CoSo` áp dụng:", value=cur_coso)
+                    with u_c2:
+                        default_role_idx = role_choices.index(cur_quyen) if cur_quyen in role_choices else 0
+                        sel_quyen = st.selectbox("Nhóm quyền (`NhomQuyen`):", role_choices, index=default_role_idx)
+                        custom_quyen = st.text_input("Hoặc nhập tay `NhomQuyen` (nếu cần):", value="")
+                    with u_c3:
+                        new_donvi_text = st.text_input("Đơn vị (`DonVi`, vd: 990.1 / 990.1.GDV):", value=cur_donvi)
+                        ly_do_info = st.text_input("Ghi chú cập nhật:", value="Cập nhật CoSo / NhomQuyen / DonVi")
+
+                    submit_info_cb = st.form_submit_button("💾 Lưu cập nhật CoSo / NhomQuyen / DonVi", type="primary", use_container_width=True)
+                    if submit_info_cb:
+                        final_coso = sel_coso_preset if sel_coso_preset != "-- Nhập/giữ giá trị tùy chỉnh --" else new_coso_text.strip()
+                        if not final_coso:
+                            final_coso = new_coso_text.strip()
+                        final_quyen = custom_quyen.strip().upper() if custom_quyen.strip() else str(sel_quyen).strip().upper()
+                        final_donvi = new_donvi_text.strip()
+
+                        idx_u = df_cb[df_cb['MaNV'].astype(str).str.strip() == str(selected_edit_nv).strip()].index
+                        if not idx_u.empty:
+                            df_cb.loc[idx_u, 'CoSo'] = final_coso
+                            df_cb.loc[idx_u, 'NhomQuyen'] = final_quyen
+                            df_cb.loc[idx_u, 'DonVi'] = final_donvi
+                            df_cb.to_excel(path_canbo, index=False)
+
+                            new_log = pd.DataFrame([{
+                                "ThoiGian": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "NguoiThucHien": st.session_state.get('current_manv', 'admin'),
+                                "TaiKhoanDuocReset": str(selected_edit_nv).strip(),
+                                "GhiChu": f"{ly_do_info.strip()} | CoSo='{final_coso}', NhomQuyen='{final_quyen}', DonVi='{final_donvi}'"
+                            }])
+                            if os.path.exists(log_path):
+                                new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
+                            new_log.to_excel(log_path, index=False)
+
+                            st.success(
+                                f"🎉 Đã cập nhật thông tin cho **{selected_edit_nv} - {cur_ten}** "
+                                f"(`CoSo`: **{final_coso or '—'}**, `NhomQuyen`: **{final_quyen or '—'}**, `DonVi`: **{final_donvi or '—'}**)."
+                            )
+                            st.rerun()
 
             st.markdown("---")
             col_admin1, col_admin2 = st.columns(2)
@@ -963,9 +1152,20 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
             # Cột 1: Cấp lại mật khẩu cho nhân viên / KSV
             with col_admin1:
                 st.markdown("#### 🔄 Cấp lại mật khẩu Nhân viên / KSV")
+                search_reset_kw = st.text_input(
+                    "🔍 Tìm theo Mã NV hoặc Tên NV (để reset mật khẩu):",
+                    value="",
+                    placeholder="Nhập mã NV hoặc tên...",
+                    key="admin_search_reset_nv",
+                )
+                filtered_reset_ma = _filter_ma_by_keyword(nv_only_ma, nv_only_labels, search_reset_kw)
+
                 with st.form("admin_reset_nv_form"):
-                    list_ma_nv = [m for m in df_cb['MaNV'].tolist() if str(m).strip().lower() != 'admin']
-                    selected_nv = st.selectbox("Chọn Mã Cán Bộ cần reset mật khẩu:", list_ma_nv)
+                    selected_nv = st.selectbox(
+                        "Chọn Cán Bộ cần reset mật khẩu:",
+                        filtered_reset_ma,
+                        format_func=lambda x: nv_only_labels.get(x, x),
+                    )
                     new_default_pass = st.text_input("Mật khẩu cấp lại (mặc định):", value="00")
                     ly_do_nv = st.text_input("Lý do cấp lại:", value="Quên mật khẩu / Cấp lại theo yêu cầu")
 
@@ -992,7 +1192,7 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                                 new_log = pd.concat([pd.read_excel(log_path), new_log], ignore_index=True)
                             new_log.to_excel(log_path, index=False)
 
-                            st.success(f"🎉 Đã reset mật khẩu cho **{selected_nv}** thành `{new_default_pass}` (bắt buộc đổi khi đăng nhập lại).")
+                            st.success(f"🎉 Đã reset mật khẩu cho **{nv_only_labels.get(selected_nv, selected_nv)}** thành `{new_default_pass}` (bắt buộc đổi khi đăng nhập lại).")
                             st.rerun()
 
             # Cột 2: Đổi mật khẩu Admin & Cập nhật Mã khôi phục hệ thống
