@@ -21,6 +21,11 @@ GSHEET_SCOPES = [
 ]
 
 
+def _normalize_col_key(val):
+    s = str(val or "").strip().lower().replace("_", " ")
+    return re.sub(r"\s+", " ", s)
+
+
 def _norm_ma_dv(val):
     """
     Chuẩn hóa mã đơn vị thống nhất dạng dấu chấm chữ thường (vd: '990.1', '990.3', '990.1.gdv').
@@ -199,11 +204,6 @@ def _matrix_to_df(values):
 
 
 def _ensure_ds_columns(df):
-    """
-    Không tự chèn thêm cột NOP KHO hoặc các cột phân quyền vào Ds_giaodichtienmoi
-    để giữ nguyên cấu trúc bảng đã có sẵn trên Google Sheets.
-    Chỉ đảm bảo các cột số liệu mệnh giá thu (_THU, TONG THU) nếu thật sự thiếu.
-    """
     if df is None:
         return pd.DataFrame()
     df_out = df.copy()
@@ -316,69 +316,143 @@ def _detect_base_code(raw_val):
     return s
 
 
-def _infer_don_vi_ql(ma_dv, ten_dv=""):
-    s_ma = _norm_ma_dv(ma_dv)
-    s_ten = str(ten_dv or "").strip().lower()
+def _match_coso_ten_don_vi(cell_ten_dv, coso_cb):
+    """
+    Kiểm tra TEN DON VI (trên gl_tienmo) có khớp với CoSo (trong Thamso_canbo) hay không.
+    """
+    ten_low = str(cell_ten_dv or "").strip().lower()
+    cs_raw = str(coso_cb or "").strip().lower()
+    if not ten_low or not cs_raw or cs_raw in ("nan", "none"):
+        return False
 
-    if not s_ma or s_ma == "nan":
-        return ""
+    if ten_low == cs_raw or cs_raw in ten_low or ten_low in cs_raw:
+        return True
 
-    if s_ma == "990":
-        return "990"
+    base_cs = _detect_base_code(cs_raw)
+    base_ten = _detect_base_code(ten_low)
+    return bool(base_cs and base_ten and base_cs == base_ten)
 
-    for code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
-        if s_ma == code or s_ma.startswith(f"{code}."):
-            return code
 
-    if "cơ sở 1" in s_ten or "co so 1" in s_ten or "194 trần quang khải" in s_ten:
-        return "990.1"
-    if "cơ sở 2" in s_ten or "co so 2" in s_ten:
-        return "990.3"
-    if "hp" in s_ten or "hải phòng" in s_ten:
-        return "990.5"
-    if "hđ" in s_ten or "hd" in s_ten or "hưng yên" in s_ten:
-        return "990.6"
-    if "nvc" in s_ten:
-        return "990.7"
+def _get_allowed_operational_fund_codes(path_gl, canbo_info, role_upper):
+    """
+    Trả về danh sách mã quỹ được phép thao tác (Nhập mới & Xử lý) theo từng nhóm:
+    - NV / KSV: chỉ '990.x.gdv' thuộc đơn vị của cán bộ
+    - THỦ KHO / THU KHO: chỉ '990.x' thuộc đơn vị của cán bộ
+    """
+    role_clean = str(role_upper or "").strip().upper()
+    raw_donvi = str((canbo_info or {}).get("donvi") or "").strip()
+    raw_coso = str((canbo_info or {}).get("coso") or "").strip()
 
-    return _detect_base_code(s_ma)
+    base_code = (
+        _detect_base_code(raw_donvi)
+        or _detect_base_code(raw_coso)
+        or _norm_ma_dv(raw_donvi)
+        or _norm_ma_dv(raw_coso)
+    )
+
+    if not base_code and raw_coso and os.path.exists(path_gl):
+        try:
+            wb_m = openpyxl.load_workbook(path_gl, data_only=True)
+            ws_m = wb_m.active
+            headers_m = [ws_m.cell(row=2, column=c).value for c in range(1, ws_m.max_column + 1)]
+            ma_idx, ten_idx = 1, 2
+            for c_i, h_val in enumerate(headers_m, start=1):
+                h_norm = _normalize_col_key(h_val)
+                if h_norm in ["ma don vi", "mã đơn vị", "madonvi"]:
+                    ma_idx = c_i
+                elif h_norm in ["ten don vi", "tên đơn vị", "tendonvi"]:
+                    ten_idx = c_i
+            for r in range(3, ws_m.max_row + 1):
+                ma_norm = _norm_ma_dv(ws_m.cell(row=r, column=ma_idx).value)
+                ten_val = ws_m.cell(row=r, column=ten_idx).value
+                if _match_coso_ten_don_vi(ten_val, raw_coso):
+                    b = _detect_base_code(ma_norm)
+                    if b:
+                        base_code = b
+                        break
+        except Exception:
+            pass
+
+    if not base_code or base_code == "990":
+        return []
+
+    if role_clean in ["NV", "KSV"]:
+        target_code = _norm_ma_dv(f"{base_code}.gdv")
+    elif role_clean in ["THỦ KHO", "THU KHO"]:
+        target_code = _norm_ma_dv(base_code)
+    else:
+        return []
+
+    return [target_code] if target_code else []
+
+
+def _is_don_vi_ql_header(header_val):
+    h_norm = _normalize_col_key(header_val)
+    if not h_norm:
+        return False
+    return (
+        h_norm
+        in {
+            "don vi ql",
+            "đơn vị ql",
+            "donvi ql",
+            "đơn vị quản lý",
+            "don vi quan ly",
+        }
+        or "vi ql" in h_norm
+        or "donvi ql" in h_norm
+    )
+
+
+def _find_don_vi_ql_col_idx(raw_headers):
+    for idx, h in enumerate(raw_headers or []):
+        if _is_don_vi_ql_header(h):
+            return idx
+    return None
 
 
 def _is_meta_text_header(header_val):
-    h_norm = str(header_val or "").strip().lower().replace("_", " ")
-    return h_norm in [
+    if _is_don_vi_ql_header(header_val):
+        return True
+    h_norm = _normalize_col_key(header_val)
+    return h_norm in {
         "ma don vi",
         "mã đơn vị",
+        "madonvi",
         "ten don vi",
         "tên đơn vị",
+        "tendonvi",
         "don vi ql",
         "đơn vị ql",
         "donvi ql",
+        "đơn vị quản lý",
+        "don vi quan ly",
         "don vi xl",
         "đơn vị xl",
         "donvi xl",
-    ]
+    }
 
 
 def _is_ma_dv_header(header_val):
-    h_norm = str(header_val or "").strip().lower().replace("_", " ")
-    return h_norm in [
+    if _is_don_vi_ql_header(header_val):
+        return True
+    h_norm = _normalize_col_key(header_val)
+    return h_norm in {
         "ma don vi",
         "mã đơn vị",
+        "madonvi",
         "don vi ql",
         "đơn vị ql",
         "donvi ql",
+        "đơn vị quản lý",
+        "don vi quan ly",
         "don vi xl",
         "đơn vị xl",
         "donvi xl",
-    ]
+    }
 
 
 def _ensure_gl_extra_columns(path_gl, sheet_id_gl=None, sync_gsheet=False):
-    """
-    Không chèn thêm cột DON VI XL / DON VI QL vào gl_tienmo để tránh phá cấu trúc báo cáo.
-    Chỉ chuẩn hóa định dạng mã đơn vị ('990.1', '990.3'...) nếu file local đã tồn tại.
-    """
     if not path_gl or not os.path.exists(path_gl):
         return
 
@@ -405,12 +479,6 @@ def _ensure_gl_extra_columns(path_gl, sheet_id_gl=None, sync_gsheet=False):
 
 
 def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl):
-    """
-    Tải dữ liệu từ Google Sheet gl_tienmo về file Excel local bằng openpyxl:
-    - Giữ nguyên cấu trúc cột gốc của bảng.
-    - Chuẩn hóa mã đơn vị về '990.1', '990.3'... dạng Text (@).
-    - Giữ số lượng tờ/thành tiền dạng số nguyên sạch (#,##0), không sinh đuôi .0.
-    """
     matrix = _fetch_gsheet_matrix_cached(sheet_id_gl)
     if not matrix:
         pd.DataFrame().to_excel(path_gl, index=False, header=False)
@@ -429,14 +497,14 @@ def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl):
             h_name = header_row_2[c_idx] if c_idx < len(header_row_2) else ""
             cell = ws.cell(row=r_idx + 1, column=c_idx + 1)
 
-            if r_idx >= 2 and c_idx >= 2 and not _is_meta_text_header(h_name):
-                num_val = _clean_int_or_float(cell_val)
-                cell.value = num_val
-                cell.number_format = "#,##0"
-            elif r_idx >= 2 and (c_idx == 0 or _is_ma_dv_header(h_name)):
+            if r_idx >= 2 and (c_idx == 0 or _is_ma_dv_header(h_name)):
                 disp_code = _format_ma_dv_display(cell_val)
                 cell.value = disp_code if disp_code else str(cell_val or "").strip()
                 cell.number_format = "@"
+            elif r_idx >= 2 and c_idx >= 2 and not _is_meta_text_header(h_name):
+                num_val = _clean_int_or_float(cell_val)
+                cell.value = num_val
+                cell.number_format = "#,##0"
             else:
                 cell.value = str(cell_val or "").strip()
 
@@ -444,11 +512,6 @@ def _sync_gsheet_gl_to_local(path_gl, sheet_id_gl):
 
 
 def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
-    """
-    Đẩy dữ liệu từ file Excel local lên Google Sheet gl_tienmo:
-    - Không gọi ws.clear() để giữ nguyên merge cells, định dạng ô, màu sắc và kẻ khung trên Google Sheet.
-    - Ép kiểu văn bản ('990.1', '990.3'...) cho các cột mã đơn vị để không bị đổi thành dấu phẩy/số thập phân.
-    """
     gc = _get_gspread_client()
     sh = gc.open_by_key(sheet_id_gl)
     ws = sh.sheet1
@@ -472,14 +535,14 @@ def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
             is_meta = _is_meta_text_header(h_name)
             is_code_col = (c == 1) or _is_ma_dv_header(h_name)
 
-            if r >= 3 and c >= 3 and not is_meta:
-                row_items.append(_clean_int_or_float(val))
-            elif r >= 3 and is_code_col:
+            if r >= 3 and is_code_col:
                 disp_code = _format_ma_dv_display(val)
                 if disp_code:
                     row_items.append(f"'{disp_code}")
                 else:
                     row_items.append("" if val is None else str(val).strip())
+            elif r >= 3 and c >= 3 and not is_meta:
+                row_items.append(_clean_int_or_float(val))
             else:
                 if val is None or (isinstance(val, float) and np.isnan(val)):
                     row_items.append("")
@@ -487,7 +550,6 @@ def _push_local_gl_to_gsheet(path_gl, sheet_id_gl):
                     row_items.append(str(val).strip())
         out_matrix.append(row_items)
 
-    # Bảo toàn tiêu đề nhóm ở dòng 1 nếu đang trống
     if len(out_matrix) >= 1 and len(out_matrix[0]) >= 22:
         if not str(out_matrix[0][2]).strip():
             out_matrix[0][2] = "TRONG KHO"
@@ -582,10 +644,6 @@ def get_list_accounts_from_gl(path_gl):
 
 
 def _get_nop_kho_fund_options_from_gl(path_gl):
-    """
-    Lấy danh sách quỹ từ gl_tienmo (ví dụ 990.1.GDV, 990.3.GDV...) để chọn
-    và map sang cột DON VI XL trên Ds_giaodichtienmoi.
-    """
     fallback_funds = [
         "990.1.GDV - Quỹ GDV Cơ sở 1",
         "990.3.GDV - Quỹ GDV Cơ sở 2",
@@ -723,7 +781,7 @@ def get_canbo_info(param_dir, current_user):
                 u_clean == ma_low
                 or u_clean == ten_low
                 or (u_code_part and u_code_part == ma_low)
-                or (u_low_check := (ma_low and ten_low and f"{ma_low} - {ten_low}" == u_clean))
+                or (ma_low and ten_low and f"{ma_low} - {ten_low}" == u_clean)
                 or (ten_low and u_clean in ten_low)
                 or (u_clean and ten_low and ten_low in u_clean)
             ):
@@ -749,10 +807,6 @@ def get_canbo_info(param_dir, current_user):
 
 
 def _format_actor_with_code(current_user, param_dir=None, canbo_info=None):
-    """
-    Trả về chuỗi định dạng 'MãCB - TênCB' để lưu vào Ds_giaodichtienmoi.
-    Nếu không tìm thấy mã trong Thamso_canbo.xlsx thì giữ nguyên current_user.
-    """
     u_str = "" if current_user is None else str(current_user).strip()
     if not u_str or u_str.lower() == "nan":
         return ""
@@ -782,11 +836,6 @@ def _format_actor_with_code(current_user, param_dir=None, canbo_info=None):
 
 
 def _render_ng_info_card(ten_nv, ban_tt, dien_giai, title_prefix="🧾 Thông Tin NG"):
-    """
-    Hiển thị khối Thông tin NG ở đầu màn hình phê duyệt chia 2 dòng:
-    - Dòng 1: Tên NV và Ban/TT
-    - Dòng 2: Diễn Giải (hiển thị đầy đủ, xuống dòng rõ ràng, dễ đọc)
-    """
     t_nv = str(ten_nv or "").strip()
     b_tt = str(ban_tt or "").strip()
     d_giai = str(dien_giai or "").strip()
@@ -825,15 +874,16 @@ def _render_ng_info_card(ten_nv, ban_tt, dien_giai, title_prefix="🧾 Thông Ti
 def _resolve_user_don_vi_xl(current_user, role_upper, canbo_info):
     raw_dv = str(canbo_info.get("donvi") or "").strip()
     raw_cs = str(canbo_info.get("coso") or "").strip()
+    base = _detect_base_code(raw_dv or raw_cs)
 
+    if role_upper in ["NV", "KSV", "GDV"] and base:
+        return f"{base}.GDV"
+    if role_upper in ["THỦ KHO", "THU KHO", "LĐ_HUB", "LD_HUB"] and base:
+        return base
     if raw_dv and raw_dv.lower() != "nan":
         return raw_dv
-    if role_upper == "LĐ_HUB" and raw_cs and raw_cs.lower() != "nan":
-        return raw_cs
     if raw_cs and raw_cs.lower() != "nan":
-        base = _detect_base_code(raw_cs)
-        if base:
-            return f"{base}.GDV" if role_upper in ["NV", "GDV", "KSV"] else base
+        return raw_cs
     return ""
 
 
@@ -841,90 +891,191 @@ def _filter_tx_report_by_role(df_tx, role_upper, canbo_info):
     if df_tx is None or df_tx.empty:
         return df_tx.copy() if df_tx is not None else pd.DataFrame()
 
-    if role_upper in ["GIÁM ĐỐC", "LĐTT", "ADMIN"]:
+    if role_upper in ["GIÁM ĐỐC", "GIAM DOC", "LĐTT", "LDTT", "ADMIN"]:
         return df_tx.copy()
 
     col_dv = "DON VI XL" if "DON VI XL" in df_tx.columns else ("DON VI LY" if "DON VI LY" in df_tx.columns else None)
     if not col_dv:
         return df_tx.iloc[0:0].copy()
 
-    if role_upper == "LĐ_HUB":
-        base_code = _detect_base_code(canbo_info.get("coso") or canbo_info.get("donvi"))
+    base_code = _detect_base_code(canbo_info.get("donvi") or canbo_info.get("coso"))
+    if role_upper in ["LĐ_HUB", "LD_HUB"]:
         if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
             allowed = {base_code, f"{base_code}.gdv"}
             return df_tx[df_tx[col_dv].apply(_norm_ma_dv).isin(allowed)].copy()
         return df_tx.iloc[0:0].copy()
 
-    if role_upper == "NV":
-        base_code = _detect_base_code(canbo_info.get("donvi") or canbo_info.get("coso"))
+    if role_upper in ["NV", "KSV"]:
         if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
-            allowed = {base_code, f"{base_code}.gdv"}
-            return df_tx[df_tx[col_dv].apply(_norm_ma_dv).isin(allowed)].copy()
+            return df_tx[df_tx[col_dv].apply(_norm_ma_dv) == f"{base_code}.gdv"].copy()
+        return df_tx.iloc[0:0].copy()
+
+    if role_upper in ["THỦ KHO", "THU KHO"]:
+        if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
+            return df_tx[df_tx[col_dv].apply(_norm_ma_dv) == base_code].copy()
         return df_tx.iloc[0:0].copy()
 
     raw_dv = _norm_ma_dv(canbo_info.get("donvi") or canbo_info.get("coso"))
     if raw_dv:
-        base_code = _detect_base_code(raw_dv)
         allowed = {raw_dv, base_code, f"{base_code}.gdv"} - {""}
         return df_tx[df_tx[col_dv].apply(_norm_ma_dv).isin(allowed)].copy()
     return df_tx.iloc[0:0].copy()
 
 
-def _filter_gl_rows_by_role(rows_data, headers, role_upper, canbo_info):
+def _find_gl_key_indices(data_gl, header_row_idx):
+    ma_dv_idx = 0
+    ten_dv_idx = 1
+    don_vi_ql_idx = None
+
+    search_order = []
+    for idx_r in [header_row_idx, 1, 0, 2, 3]:
+        if 0 <= idx_r < len(data_gl) and idx_r not in search_order:
+            search_order.append(idx_r)
+
+    for r_i in search_order:
+        row_vals = data_gl[r_i]
+        for c_i, h in enumerate(row_vals):
+            h_norm = _normalize_col_key(h)
+            if not h_norm:
+                continue
+            if h_norm in {"ma don vi", "mã đơn vị", "madonvi"}:
+                ma_dv_idx = c_i
+            elif h_norm in {"ten don vi", "tên đơn vị", "tendonvi"}:
+                ten_dv_idx = c_i
+            elif _is_don_vi_ql_header(h):
+                don_vi_ql_idx = c_i
+        if don_vi_ql_idx is not None:
+            break
+
+    return ma_dv_idx, ten_dv_idx, don_vi_ql_idx
+
+
+def _expand_rows_by_don_vi_ql(all_body_rows, selected_rows, ma_dv_idx, don_vi_ql_idx, max_hops=3):
+    """
+    Khi danh sách có dòng mang MA DON VI = X (vd: 990.1), tự động kèm theo
+    tất cả các dòng có DON VI QL = X.
+    """
+    if not all_body_rows or not selected_rows or don_vi_ql_idx is None:
+        return selected_rows
+
+    def _row_key(r):
+        m_val = _norm_ma_dv(r[ma_dv_idx]) if ma_dv_idx < len(r) else ""
+        q_val = _norm_ma_dv(r[don_vi_ql_idx]) if don_vi_ql_idx < len(r) else ""
+        t_val = str(r[1]).strip().lower() if len(r) > 1 and r[1] is not None else ""
+        return (m_val, q_val, t_val)
+
+    result = list(selected_rows)
+    seen_keys = {_row_key(r) for r in result}
+
+    for _ in range(max_hops):
+        active_ma_codes = set()
+        for r in result:
+            if ma_dv_idx < len(r):
+                m_norm = _norm_ma_dv(r[ma_dv_idx])
+                m_base = _detect_base_code(r[ma_dv_idx])
+                if m_norm:
+                    active_ma_codes.add(m_norm)
+                if m_base:
+                    active_ma_codes.add(m_base)
+
+        if not active_ma_codes:
+            break
+
+        added_in_hop = 0
+        for r in all_body_rows:
+            rk = _row_key(r)
+            if rk in seen_keys:
+                continue
+            ql_raw = r[don_vi_ql_idx] if don_vi_ql_idx < len(r) else ""
+            ql_norm = _norm_ma_dv(ql_raw)
+            ql_base = _detect_base_code(ql_raw)
+            if (ql_norm and ql_norm in active_ma_codes) or (ql_base and ql_base in active_ma_codes):
+                result.append(r)
+                seen_keys.add(rk)
+                added_in_hop += 1
+
+        if added_in_hop == 0:
+            break
+
+    return result
+
+
+def _filter_gl_rows_by_role(rows_data, headers, role_upper, canbo_info, data_gl=None, header_row_idx=1):
     if not rows_data:
         return rows_data
 
-    if role_upper in ["GIÁM ĐỐC", "LĐTT", "ADMIN"]:
+    role_clean = str(role_upper or "").strip().upper()
+    if role_clean in ["GIÁM ĐỐC", "GIAM DOC", "ADMIN"]:
         return rows_data
 
-    don_vi_ql_idx = None
-    for idx, h in enumerate(headers):
-        h_norm = str(h or "").strip().lower().replace("_", " ")
-        if h_norm in ["don vi ql", "đơn vị ql", "donvi ql", "don vi xl", "đơn vị xl", "donvi xl"]:
-            don_vi_ql_idx = idx
-            break
+    if data_gl is not None:
+        ma_dv_idx, ten_dv_idx, don_vi_ql_idx = _find_gl_key_indices(data_gl, header_row_idx)
+    else:
+        ma_dv_idx, ten_dv_idx, don_vi_ql_idx = _find_gl_key_indices([headers], 0)
 
-    if role_upper == "LĐ_HUB":
-        base_code = _detect_base_code(canbo_info.get("coso") or canbo_info.get("donvi"))
-        if base_code not in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
+    raw_donvi_cb = str((canbo_info or {}).get("donvi") or "").strip()
+    raw_coso_cb = str((canbo_info or {}).get("coso") or "").strip()
+
+    norm_donvi_cb = _norm_ma_dv(raw_donvi_cb)
+    base_donvi_cb = _detect_base_code(raw_donvi_cb or raw_coso_cb)
+    ld_match_codes = {c for c in [norm_donvi_cb, base_donvi_cb] if c}
+
+    if role_clean in ["LĐTT", "LDTT", "LĐ_HUB", "LD_HUB"]:
+        if not ld_match_codes:
             return []
-        if don_vi_ql_idx is not None:
-            return [
-                r for r in rows_data
-                if don_vi_ql_idx < len(r) and _detect_base_code(r[don_vi_ql_idx]) == base_code
-            ]
-        allowed_codes = {base_code, f"{base_code}.gdv"}
-        return [
-            r for r in rows_data
-            if len(r) > 0 and _norm_ma_dv(r[0]) in allowed_codes
-        ]
-
-    if role_upper == "NV":
-        base_code = _detect_base_code(canbo_info.get("donvi") or canbo_info.get("coso"))
-        if base_code in ["990.1", "990.3", "990.5", "990.6", "990.7"]:
-            target_gdv = f"{base_code}.gdv"
-            return [
-                r for r in rows_data
-                if len(r) > 0 and _norm_ma_dv(r[0]) == target_gdv
-            ]
-        return []
-
-    if role_upper == "LĐCN":
-        raw_dv = _norm_ma_dv(canbo_info.get("donvi") or canbo_info.get("coso"))
-        base_code = _detect_base_code(raw_dv)
-        allowed = {raw_dv, base_code} - {""}
         result_rows = []
         for r in rows_data:
-            ma_dv_cell = _norm_ma_dv(r[0]) if len(r) > 0 else ""
-            dv_ql_cell = _norm_ma_dv(r[don_vi_ql_idx]) if (don_vi_ql_idx is not None and don_vi_ql_idx < len(r)) else ""
-            if ma_dv_cell in allowed or (dv_ql_cell and dv_ql_cell in allowed):
+            ma_dv_cell = _norm_ma_dv(r[ma_dv_idx]) if ma_dv_idx < len(r) else ""
+            dv_ql_raw = (
+                r[don_vi_ql_idx]
+                if (don_vi_ql_idx is not None and don_vi_ql_idx < len(r))
+                else ""
+            )
+            dv_ql_cell = _norm_ma_dv(dv_ql_raw)
+            dv_ql_base = _detect_base_code(dv_ql_raw)
+
+            if (
+                (ma_dv_cell and ma_dv_cell in ld_match_codes)
+                or (dv_ql_cell and dv_ql_cell in ld_match_codes)
+                or (dv_ql_base and dv_ql_base in ld_match_codes)
+            ):
+                result_rows.append(r)
+
+        return _expand_rows_by_don_vi_ql(rows_data, result_rows, ma_dv_idx, don_vi_ql_idx)
+
+    if role_clean in ["NV", "KSV"]:
+        target_gdv = f"{base_donvi_cb}.gdv" if base_donvi_cb else ""
+        if not target_gdv and not raw_coso_cb:
+            return []
+        result_rows = []
+        for r in rows_data:
+            ma_dv_cell = _norm_ma_dv(r[ma_dv_idx]) if ma_dv_idx < len(r) else ""
+            ten_dv_cell = r[ten_dv_idx] if ten_dv_idx < len(r) else ""
+            if not _is_gdv_code(ma_dv_cell):
+                continue
+            if (target_gdv and ma_dv_cell == target_gdv) or (
+                raw_coso_cb and _match_coso_ten_don_vi(ten_dv_cell, raw_coso_cb)
+            ):
                 result_rows.append(r)
         return result_rows
 
-    raw_dv = _norm_ma_dv(canbo_info.get("donvi") or canbo_info.get("coso"))
-    if raw_dv:
-        return [r for r in rows_data if len(r) > 0 and _norm_ma_dv(r[0]) == raw_dv]
-    return []
+    if role_clean in ["THỦ KHO", "THU KHO"]:
+        if not base_donvi_cb:
+            return []
+        return [
+            r for r in rows_data
+            if ma_dv_idx < len(r) and _norm_ma_dv(r[ma_dv_idx]) == base_donvi_cb
+        ]
+
+    norm_coso_cb = _norm_ma_dv(raw_coso_cb)
+    allowed = {c for c in [norm_donvi_cb, norm_coso_cb, base_donvi_cb] if c}
+    if not allowed:
+        return []
+    base_rows = [
+        r for r in rows_data
+        if ma_dv_idx < len(r) and _norm_ma_dv(r[ma_dv_idx]) in allowed
+    ]
+    return _expand_rows_by_don_vi_ql(rows_data, base_rows, ma_dv_idx, don_vi_ql_idx)
 
 
 def _get_row_index_by_ma_dv(ws, kho_code):
@@ -945,7 +1096,7 @@ def _get_block_mg_cols(ws, start_col, end_col):
         val = header_row[col_idx - 1]
         try:
             mg_val = int(float(val))
-            if mg_val in DENOMINATIONS:
+            if mg_val in DENOMINATIONS and mg_val not in cols_map:
                 cols_map[mg_val] = {
                     "to_col": col_idx,
                     "tt_col": col_idx + 1,
@@ -1212,21 +1363,18 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
     is_dvxl_gdv = _is_gdv_code(dvxl_norm)
     is_dvxl_kho_con = dvxl_norm in HUB_CODES or (not is_dvxl_gdv and _is_under_990(dvxl_norm))
 
-    # 1. THU + NHNN
     if thu_chi == "THU" and loai_nv == "NHNN":
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_990, True, ccmg_data, dv_map, 40)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, dv_map, 40)
 
-    # 2. THU + Chi nhánh
     elif thu_chi == "THU" and loai_nv == "Chi nhánh":
         apply_delta_block_wb(idx_990, True, ccmg_data, tk_map, 21)
         apply_delta_block_wb(idx_dvxl, True, ccmg_data, tk_map, 21)
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # 3. CHI + Điều chuyển CN
     elif thu_chi == "CHI" and loai_nv == "Điều chuyển CN":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
@@ -1236,7 +1384,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # 4. CHI + Chi nhánh
     elif thu_chi == "CHI" and loai_nv == "Chi nhánh":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
@@ -1245,7 +1392,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, False, ccmg_data, dv_map, 40)
 
-    # 5. CHI + Nội bộ
     elif thu_chi == "CHI" and loai_nv == "Nội bộ":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
@@ -1255,7 +1401,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
             apply_delta_block_wb(idx_makh, True, ccmg_data, tk_map, 21)
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # 6. CHI + Tạm ứng
     elif thu_chi == "CHI" and loai_nv == "Tạm ứng":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
@@ -1266,7 +1411,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         if idx_makh is not None:
             apply_delta_block_wb(idx_makh, True, ccmg_data, dv_map, 40)
 
-    # 7 & 8. CHI + Cá Nhân / NG
     elif thu_chi == "CHI" and loai_nv in ["Cá Nhân", "NG"]:
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
@@ -1280,7 +1424,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
         else:
             apply_delta_block_wb(idx_dvxl, False, ccmg_data, dv_map, 40)
 
-    # THU + Hoàn ứng
     elif thu_chi == "THU" and loai_nv == "Hoàn ứng":
         if idx_dvxl is None:
             return False, f"Lỗi: Đơn vị xử lý '{don_vi_xl}' không có sẵn trên Sổ cái gl_tienmo!"
@@ -1301,14 +1444,6 @@ def execute_hach_toan_kho(path_gl, row_item, ccmg_data, df_all_tx=None, current_
 
 
 def _aggregate_nop_kho_for_user(df_tx, don_vi_xl_user, ngay_lam_viec):
-    """
-    Chỉ lấy giao dịch có:
-    - DON VI XL khớp với mã quỹ được chọn (don_vi_xl_user)
-    - LOAI NV thuộc ['Cá Nhân', 'NG']
-    - Cột NOP KHO đang trắng
-    - NGAY HIEU LUC == ngay_lam_viec
-    Không đụng tới sổ cái gl_tienmo. Đọc thẳng SỐ TỜ từ các cột {mg}_THU.
-    """
     empty_to = {mg: 0 for mg in DENOMINATIONS}
     empty_tt = {mg: 0 for mg in DENOMINATIONS}
 
@@ -1863,14 +1998,31 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
     else:
         pd.DataFrame(columns=["MA CCCD", "TEN KH", "DIACHI KH"]).to_excel(path_kh, index=False)
 
+    # Phân quyền:
+    # - Phê duyệt: chỉ GIÁM ĐỐC (tất cả) và LĐ_HUB (đúng HUB của mình)
+    # - Nhập mới & Xử lý: NV/KSV xử lý 990.x.GDV; THỦ KHO xử lý 990.x
     role_upper = str(user_role).strip().upper()
-    is_giam_doc = role_upper in ["GIÁM ĐỐC", "LĐTT"]
-    is_ld_hub = role_upper == "LĐ_HUB"
+    is_giam_doc = role_upper in ["GIÁM ĐỐC", "GIAM DOC"]
+    is_ld_hub = role_upper in ["LĐ_HUB", "LD_HUB"]
+    is_nv_ksv = role_upper in ["NV", "KSV"]
+    is_thu_kho = role_upper in ["THỦ KHO", "THU KHO"]
+    can_operate_tx = is_nv_ksv or is_thu_kho
 
     canbo_info = get_canbo_info(param_dir, current_user)
     actor_display = _format_actor_with_code(current_user, param_dir=param_dir, canbo_info=canbo_info)
-    assigned_coso_ld_hub = canbo_info.get("coso", "") if is_ld_hub else ""
+    assigned_coso_ld_hub = (
+        (canbo_info.get("coso") or canbo_info.get("donvi") or "").strip()
+        if is_ld_hub
+        else ""
+    )
     user_don_vi_xl = _resolve_user_don_vi_xl(current_user, role_upper, canbo_info)
+
+    allowed_op_codes = (
+        _get_allowed_operational_fund_codes(path_gl, canbo_info, role_upper)
+        if can_operate_tx
+        else []
+    )
+    allowed_op_set = set(allowed_op_codes)
 
     coso_options = ["990.1 - Cơ sở 1", "990.3 - Cơ sở 2", "990.5 - CS HP", "990.6 - CS HĐ", "990.7 - Hub NVC"]
     if os.path.exists(path_coso):
@@ -2042,12 +2194,26 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
     # TAB 1: GIAO DỊCH THU / CHI
     # =========================================================================
     if current_tab == "📥 Giao Dịch Thu/Chi":
-        if is_giam_doc or is_ld_hub or role_upper in ["LĐTT", "ADMIN"]:
-            st.warning("⚠️ Tài khoản nhóm quản lý cấp cao / Lãnh đạo không có quyền lập hoặc nhập liệu giao dịch.")
+        if not can_operate_tx:
+            st.warning(
+                "⚠️ Chức năng Nhập mới giao dịch chỉ dành cho nhóm **NV / KSV** (quỹ `990.x.GDV`) "
+                "và nhóm **THỦ KHO** (kho `990.x`)."
+            )
+        elif not allowed_op_codes:
+            expected_pattern = "990.x.GDV" if is_nv_ksv else "990.x"
+            st.error(
+                f"❌ Không xác định được mã quỹ `{expected_pattern}` (`DonVi`: `{canbo_info.get('donvi') or '—'}` | "
+                f"`CoSo`: `{canbo_info.get('coso') or '—'}`) cho tài khoản **`{actor_display}`** "
+                f"(nhóm `{user_role}`)."
+            )
         else:
             col_title, col_btn_nhapmoi = st.columns([3, 1])
             with col_title:
                 st.markdown("#### 📝 Lập Giao Dịch Thu / Chi Tiền Mới")
+                st.caption(
+                    f"🔒 Nhóm `{user_role}` | Đơn vị `{canbo_info.get('donvi') or canbo_info.get('coso')}` → "
+                    f"Kho thao tác: `{', '.join(_format_ma_dv_display(c) for c in allowed_op_codes)}`"
+                )
             with col_btn_nhapmoi:
                 if not st.session_state["is_nhap_moi_active"]:
                     if st.button("➕ Nhập Mới", type="primary", use_container_width=True):
@@ -2106,7 +2272,17 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         ]
                         loai_nv = st.selectbox("📌 Loại Nghiệp Vụ", loai_nv_options, index=0, key="gd_loainv")
                     with col2:
-                        chon_coso = st.selectbox("🏢 Đơn Vị Xử Lý (Kho)", coso_options, key="gd_donvixl")
+                        op_fund_opts = []
+                        for f_code in allowed_op_codes:
+                            disp_f = _format_ma_dv_display(f_code)
+                            match_acc = next((a for a in gl_accounts if _norm_ma_dv(a.split(" - ")[0]) == f_code), "")
+                            op_fund_opts.append(match_acc if match_acc else disp_f)
+                        chon_coso = st.selectbox(
+                            "🏢 Đơn Vị Xử Lý (Kho phân quyền)",
+                            op_fund_opts,
+                            disabled=(len(op_fund_opts) <= 1),
+                            key="gd_donvixl_role_unit",
+                        )
                         don_vi_xl = _format_ma_dv_display(chon_coso.split(" - ")[0].strip())
 
                         if loai_nv in ["Tạm ứng", "Cá Nhân", "NG", "Nội bộ", "Điều chuyển CN"]:
@@ -2299,7 +2475,14 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         exclude_seq=None,
                     )
 
-                    if _norm_ma_dv(don_vi_xl) == "990":
+                    if can_operate_tx and _norm_ma_dv(don_vi_xl) not in allowed_op_set:
+                        st.session_state["persistent_msg"] = (
+                            f"❌ Đơn vị xử lý `{don_vi_xl}` không thuộc phạm vi phân quyền của nhóm `{user_role}` "
+                            f"({', '.join(_format_ma_dv_display(c) for c in allowed_op_codes)})!"
+                        )
+                        st.session_state["persistent_type"] = "error"
+                        st.rerun()
+                    elif _norm_ma_dv(don_vi_xl) == "990":
                         st.session_state["persistent_msg"] = "❌ '990' là kho tổng (các kho con), không bao giờ là DON VI XL!"
                         st.session_state["persistent_type"] = "error"
                         st.rerun()
@@ -2469,7 +2652,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                             st.rerun()
 
     # =========================================================================
-    # TAB 2: NỘP KHO (CHỌN QUỸ TỪ GL_TIENMO -> MAP DON VI XL TRÊN DS_GDTM)
+    # TAB 2: NỘP KHO
     # =========================================================================
     elif current_tab == "🏦 Nộp Kho":
         st.markdown("#### 🏦 Nộp Tiền Về Kho & In Bảng Kê A4")
@@ -2578,14 +2761,14 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         st.rerun()
 
     # =========================================================================
-    # TAB 3: PHÊ DUYỆT (LĐ)
+    # TAB 3: PHÊ DUYỆT (LĐ) — CHỈ GIÁM ĐỐC VÀ LĐ_HUB
     # =========================================================================
     elif current_tab == "🛡️ Phê Duyệt (LĐ)":
         st.markdown("#### 🛡️ Phê Duyệt Giao Dịch & Sửa Cơ Cấu Mệnh Giá")
-        st.caption("Giao diện tối ưu đồng nhất cho cả **Máy tính** và **Điện thoại / Máy tính bảng**.")
+        st.caption("Chỉ **GIÁM ĐỐC** (phê duyệt tất cả) và **LĐ_HUB** (phê duyệt đúng HUB của mình) mới có thẩm quyền phê duyệt.")
 
         if not is_giam_doc and not is_ld_hub:
-            st.warning("⚠️ Tài khoản của bạn không có thẩm quyền phê duyệt. Chức năng này chỉ dành riêng cho nhóm quyền **GIÁM ĐỐC** và **LĐ_HUB**.")
+            st.warning("⚠️ Tài khoản của bạn không có thẩm quyền phê duyệt. Chức năng này chỉ dành riêng cho **GIÁM ĐỐC** và **LĐ_HUB**.")
         else:
             try:
                 df_app = load_ds_gdtm(path_ds, sheet_id_ds=sheet_id_ds)
@@ -2603,7 +2786,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     df_cho_filtered = df_cho
                 elif is_ld_hub:
                     if not assigned_coso_ld_hub:
-                        st.error(f"❌ Không tìm thấy giá trị `CoSo` trong file `Thamso_canbo.xlsx` cho tài khoản '{actor_display}'!")
+                        st.error(f"❌ Không tìm thấy thông tin HUB (`CoSo` / `DonVi`) trong file `Thamso_canbo.xlsx` cho tài khoản '{actor_display}'!")
                         df_cho_filtered = pd.DataFrame(columns=df_cho.columns)
                     else:
                         base_c = _detect_base_code(assigned_coso_ld_hub)
@@ -2611,7 +2794,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
 
                         def match_mapped_hub(val):
                             v_str = _norm_ma_dv(val)
-                            if v_str in ["990.1", "990.1.gdv"] and base_c != "990.1":
+                            if not allowed_codes:
                                 return False
                             return v_str in allowed_codes
 
@@ -2623,7 +2806,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                 if df_cho_filtered.empty:
                     st.info(
                         f"ℹ️ Hiện không có bản ghi nào chờ phê duyệt thuộc thẩm quyền của bạn "
-                        f"(Cơ sở đọc từ file: `{assigned_coso_ld_hub if is_ld_hub else role_upper}`)."
+                        f"(Phạm vi: `{assigned_coso_ld_hub if is_ld_hub else 'Toàn hệ thống'}`)."
                     )
                 else:
                     total_cho_val = pd.to_numeric(df_cho_filtered.get("TONG THANH TIEN", 0), errors="coerce").fillna(0).sum()
@@ -2695,7 +2878,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         df_cho_display,
                         hide_index=True,
                         use_container_width=True,
-                        key="editor_pheduyet_list_v103",
+                        key="editor_pheduyet_list_v104",
                     )
 
                     selected_rows_app = edited_list_app[edited_list_app["Chọn"] == True]
@@ -2941,14 +3124,27 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                         st.rerun()
 
     # =========================================================================
-    # TAB 4: TÌM KIẾM & XỬ LÝ
+    # TAB 4: TÌM KIẾM & XỬ LÝ — NV/KSV xử lý 990.x.GDV; THỦ KHO xử lý 990.x
     # =========================================================================
     elif current_tab == "🔍 Tìm Kiếm & Xử Lý":
-        st.markdown("#### 🔍 Xử Lý Hạch Toán Kho (XL) & Quản Lý Bản Ghi (Nhân Viên)")
+        st.markdown("#### 🔍 Xử Lý Hạch Toán Kho (XL) & Quản Lý Bản Ghi")
+        st.caption(
+            "Nhóm **NV / KSV** xử lý quỹ giao dịch viên **`990.x.GDV`**; "
+            "nhóm **THỦ KHO** xử lý kho đơn vị **`990.x`**."
+        )
 
-        if is_giam_doc or is_ld_hub:
-            st.warning("⚠️ Tài khoản Lãnh đạo (Giám đốc / LĐ_HUB) tập trung thực hiện phê duyệt tại tab Phê Duyệt.")
+        if not can_operate_tx:
+            st.warning("⚠️ Tài khoản của bạn không thuộc nhóm xử lý giao dịch kho (NV/KSV xử lý `990.x.GDV`; THỦ KHO xử lý `990.x`).")
+        elif not allowed_op_codes:
+            expected_pattern = "990.x.GDV" if is_nv_ksv else "990.x"
+            st.error(
+                f"❌ Không xác định được mã quỹ `{expected_pattern}` (`DonVi`: `{canbo_info.get('donvi') or '—'}` | "
+                f"`CoSo`: `{canbo_info.get('coso') or '—'}`) cho tài khoản **`{actor_display}`**."
+            )
         else:
+            st.caption(
+                f"🔒 Nhóm `{user_role}` | Phạm vi xử lý: `{', '.join(_format_ma_dv_display(c) for c in allowed_op_codes)}`"
+            )
             try:
                 df_mgr = load_ds_gdtm(path_ds, sheet_id_ds=sheet_id_ds)
             except Exception as e:
@@ -2963,8 +3159,13 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     df_mgr["TRANG THAI"].astype(str).str.strip().isin(["Chờ Phê Duyệt", "Từ Chối Phê Duyệt", "Duyệt", "Xóa"])
                 ].copy()
 
+                if "DON VI XL" in df_editable_list.columns:
+                    df_editable_list = df_editable_list[
+                        df_editable_list["DON VI XL"].apply(_norm_ma_dv).isin(allowed_op_set)
+                    ].copy()
+
                 if df_editable_list.empty:
-                    st.info("ℹ️ Hiện không có bản ghi giao dịch nào cần xử lý.")
+                    st.info("ℹ️ Hiện không có bản ghi giao dịch nào cần xử lý thuộc phạm vi của bạn.")
                 else:
                     st.markdown("##### ✏️ Quản Lý Xử Lý Hạch Toán Kho:")
 
@@ -3005,7 +3206,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         df_mgr_display,
                         hide_index=True,
                         use_container_width=True,
-                        key="editor_nhanvien_suaxoa_v103",
+                        key="editor_nhanvien_suaxoa_v104",
                     )
 
                     selected_rows_mgr = edited_df_mgr[edited_df_mgr["Chọn"] == True]
@@ -3032,7 +3233,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                         st.session_state[f"input_gdv_{target_seq_gdv}_{mg}"] = f"{val_mg_g:,}"
                                     st.rerun()
                                 else:
-                                    st.error("❌ Bản ghi đã ở trạng thái 'Duyệt' hoặc 'XL', GDV không có quyền sửa!")
+                                    st.error("❌ Bản ghi đã ở trạng thái 'Duyệt' hoặc 'XL', không có quyền sửa!")
                     with col_act2:
                         if st.button("🗑️ Xóa Bản Ghi", key="btn_xoa_nv", use_container_width=True):
                             if not selected_seqs_xl:
@@ -3054,7 +3255,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                         save_ds_gdtm(df_mgr, path_ds, sheet_id_ds=sheet_id_ds)
 
                                     if err_cnt > 0:
-                                        st.warning(f"⚠️ Đã xóa các dòng hợp lệ. Có {err_cnt} bản ghi đã được **Duyệt** nên GDV không có quyền xóa!")
+                                        st.warning(f"⚠️ Đã xóa các dòng hợp lệ. Có {err_cnt} bản ghi đã được **Duyệt** nên không có quyền xóa!")
                                     else:
                                         st.warning("⚠️ Đã chuyển các bản ghi sang trạng thái **Xóa** thành công.")
                                     st.rerun()
@@ -3295,7 +3496,7 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                         if not row_target_gdv.empty:
                             r_val_g = row_target_gdv.iloc[0]
                             with st.container(border=True):
-                                st.markdown(f"#### ✍️ [GDV] Điều Chỉnh Cơ Cấu Mệnh Giá (Mã SEQ: `{target_seq_gdv}` - KH: `{r_val_g['TEN KH']}`)")
+                                st.markdown(f"#### ✍️ Điều Chỉnh Cơ Cấu Mệnh Giá (Mã SEQ: `{target_seq_gdv}` - KH: `{r_val_g['TEN KH']}`)")
 
                                 edit_mg_cols_g = st.columns(5)
                                 new_ccmg_gdv = {}
@@ -3494,16 +3695,59 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     data_gl.append(row_vals)
 
                 if len(data_gl) >= 2:
-                    raw_headers = data_gl[1]
+                    header_row_idx = 1
+                    for r_i in range(min(4, len(data_gl))):
+                        row_keys = {_normalize_col_key(x) for x in data_gl[r_i] if x is not None}
+                        if any(k in row_keys or _is_don_vi_ql_header(x) for k in ["ma don vi", "mã đơn vị", "don vi ql", "đơn vị ql", "donvi ql"] for x in ([None] if False else data_gl[r_i])):
+                            header_row_idx = r_i
+                            break
+
+                    _, _, don_vi_ql_idx_gl = _find_gl_key_indices(data_gl, header_row_idx)
+                    is_ldcn_role = role_upper == "LĐCN"
+                    group_row_0 = data_gl[0] if len(data_gl) >= 1 else []
+
+                    def _is_don_vi_block_col(col_idx, h_raw_str):
+                        if don_vi_ql_idx_gl is not None and col_idx == don_vi_ql_idx_gl:
+                            return False
+                        h_low = str(h_raw_str or "").strip().lower()
+                        if "(đv)" in h_low or "(dv)" in h_low or ("đơn vị" in h_low and "tên đơn vị" not in h_low and "mã đơn vị" not in h_low and "ql" not in h_low and "quản lý" not in h_low):
+                            return True
+                        if "(kho)" in h_low or "trong kho" in h_low:
+                            return False
+                        g0_val = (
+                            str(group_row_0[col_idx]).strip().lower()
+                            if col_idx < len(group_row_0) and group_row_0[col_idx] is not None
+                            else ""
+                        )
+                        if "don vi" in g0_val or "đơn vị" in g0_val:
+                            return True
+                        return col_idx >= 21
+
+                    raw_headers = data_gl[header_row_idx]
+                    body_start_idx = header_row_idx + 1
                     unique_headers = []
                     seen_counts = {}
+                    kept_col_indices = []
 
                     for idx, h in enumerate(raw_headers):
-                        h_str = str(h).strip() if pd.notna(h) and str(h).strip() else f"Col_{idx+1}"
-                        if idx < 2 or _is_meta_text_header(h_str):
-                            unique_headers.append(h_str)
+                        h_str = str(h).strip() if h is not None and str(h).strip() else f"Col_{idx+1}"
+                        is_ql_col = (don_vi_ql_idx_gl is not None and idx == don_vi_ql_idx_gl) or _is_don_vi_ql_header(h_str)
+                        is_ident_col = idx < 2 or _is_meta_text_header(h_str) or is_ql_col
+
+                        if is_ldcn_role and (not is_ident_col) and (not _is_don_vi_block_col(idx, h_str)):
+                            continue
+
+                        kept_col_indices.append(idx)
+                        if is_ident_col:
+                            col_label = "DON VI QL" if is_ql_col else h_str
+                            if col_label in seen_counts:
+                                seen_counts[col_label] += 1
+                                col_label = f"{col_label} {seen_counts[col_label]}"
+                            else:
+                                seen_counts[col_label] = 0
+                            unique_headers.append(col_label)
                         else:
-                            block_suffix = " (Kho)" if idx < 21 else " (ĐV)"
+                            block_suffix = " (ĐV)" if _is_don_vi_block_col(idx, h_str) else " (Kho)"
                             full_name = f"{h_str}{block_suffix}"
                             if full_name in seen_counts:
                                 seen_counts[full_name] += 1
@@ -3512,17 +3756,52 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                                 seen_counts[full_name] = 0
                             unique_headers.append(full_name)
 
-                    filtered_body_rows = _filter_gl_rows_by_role(data_gl[2:], raw_headers, role_upper, canbo_info)
-                    df_gl_display = pd.DataFrame(filtered_body_rows, columns=unique_headers)
+                    filtered_body_rows = _filter_gl_rows_by_role(
+                        data_gl[body_start_idx:],
+                        raw_headers,
+                        role_upper,
+                        canbo_info,
+                        data_gl=data_gl,
+                        header_row_idx=header_row_idx,
+                    )
+                    projected_body_rows = [
+                        [r[c_i] if c_i < len(r) else None for c_i in kept_col_indices]
+                        for r in filtered_body_rows
+                    ]
+                    projected_raw_headers = [raw_headers[c_i] for c_i in kept_col_indices]
+                    df_gl_display = pd.DataFrame(projected_body_rows, columns=unique_headers)
 
-                    search_dv = st.text_input("🔍 Tìm kiếm theo Mã Đơn Vị hoặc Tên Đơn Vị", key="search_gl_dv")
+                    search_dv = st.text_input("🔍 Tìm kiếm theo Mã Đơn Vị, Tên Đơn Vị hoặc DON VI QL", key="search_gl_dv")
                     if search_dv.strip() and not df_gl_display.empty:
                         q_norm = _norm_ma_dv(search_dv)
+                        q_low = search_dv.strip().lower()
                         mask = (
                             df_gl_display.iloc[:, 0].astype(str).apply(_norm_ma_dv).str.contains(q_norm, case=False, na=False)
-                            | df_gl_display.iloc[:, 1].astype(str).str.contains(search_dv.strip(), case=False, na=False)
+                            | df_gl_display.iloc[:, 1].astype(str).str.lower().str.contains(q_low, na=False)
                         )
-                        df_gl_display = df_gl_display[mask]
+                        if "DON VI QL" in df_gl_display.columns:
+                            mask = mask | df_gl_display["DON VI QL"].astype(str).apply(_norm_ma_dv).str.contains(q_norm, case=False, na=False)
+
+                        matched_indices = df_gl_display.index[mask].tolist()
+                        expanded_indices = set(matched_indices)
+                        if "DON VI QL" in df_gl_display.columns and matched_indices:
+                            active_ma_from_search = {
+                                _norm_ma_dv(df_gl_display.loc[i].iloc[0]) for i in matched_indices
+                            } | {
+                                _detect_base_code(df_gl_display.loc[i].iloc[0]) for i in matched_indices
+                            }
+                            active_ma_from_search.discard("")
+                            for idx_row, row_s in df_gl_display.iterrows():
+                                ql_s_norm = _norm_ma_dv(row_s["DON VI QL"])
+                                ql_s_base = _detect_base_code(row_s["DON VI QL"])
+                                if (ql_s_norm and ql_s_norm in active_ma_from_search) or (
+                                    ql_s_base and ql_s_base in active_ma_from_search
+                                ):
+                                    expanded_indices.add(idx_row)
+
+                        df_gl_display = df_gl_display.loc[
+                            [i for i in df_gl_display.index if i in expanded_indices]
+                        ]
 
                     st.markdown("---")
                     st.markdown(f"###### 📊 Bảng Số Dư Tồn Quỹ ({df_gl_display.shape[1]} cột):")
@@ -3530,8 +3809,12 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     df_gl_formatted = df_gl_display.copy()
                     for col_idx in range(2, df_gl_formatted.shape[1]):
                         col_name = df_gl_formatted.columns[col_idx]
-                        raw_h_name = raw_headers[col_idx] if col_idx < len(raw_headers) else ""
-                        if _is_meta_text_header(raw_h_name):
+                        raw_h_name = projected_raw_headers[col_idx] if col_idx < len(projected_raw_headers) else ""
+                        if _is_meta_text_header(raw_h_name) or _is_don_vi_ql_header(col_name):
+                            if _is_ma_dv_header(raw_h_name) or _is_don_vi_ql_header(col_name):
+                                df_gl_formatted[col_name] = df_gl_formatted[col_name].apply(
+                                    lambda v: _format_ma_dv_display(v) or ("" if v is None else str(v).strip())
+                                )
                             continue
                         col_vals = df_gl_formatted[col_name].tolist()
                         df_gl_formatted[col_name] = [
@@ -3548,15 +3831,24 @@ def show_nhap_tien_moi_page(base_dir, shared_data_dir, current_user="System", us
                     ws_gl_out = wb_gl_out.active
                     ws_gl_out.title = "TonQuyKho"
 
-                    export_matrix = data_gl[:2] + filtered_body_rows
+                    projected_header_rows = [
+                        [r[c_i] if c_i < len(r) else None for c_i in kept_col_indices]
+                        for r in data_gl[:body_start_idx]
+                    ]
+                    export_matrix = projected_header_rows + projected_body_rows
                     for r_idx, row in enumerate(export_matrix, start=1):
                         for c_idx, val in enumerate(row, start=1):
-                            cell = ws_gl_out.cell(row=r_idx, column=c_idx, value=val)
-                            h_name_c = raw_headers[c_idx - 1] if (c_idx - 1) < len(raw_headers) else ""
-                            if r_idx >= 3 and c_idx > 2 and val is not None and not _is_meta_text_header(h_name_c):
+                            h_name_c = projected_raw_headers[c_idx - 1] if (c_idx - 1) < len(projected_raw_headers) else ""
+                            if r_idx > body_start_idx and (c_idx == 1 or _is_ma_dv_header(h_name_c)):
+                                disp_m = _format_ma_dv_display(val)
+                                cell = ws_gl_out.cell(row=r_idx, column=c_idx, value=disp_m if disp_m else ("" if val is None else str(val).strip()))
+                                cell.number_format = "@"
+                            elif r_idx > body_start_idx and c_idx > 2 and val is not None and not _is_meta_text_header(h_name_c):
                                 num_v = _parse_vn_number(val)
-                                cell.value = int(round(num_v)) if num_v.is_integer() else num_v
+                                cell = ws_gl_out.cell(row=r_idx, column=c_idx, value=int(round(num_v)) if num_v.is_integer() else num_v)
                                 cell.number_format = "#,##0"
+                            else:
+                                ws_gl_out.cell(row=r_idx, column=c_idx, value=val)
 
                     wb_gl_out.save(output_gl)
                     gl_excel_data = output_gl.getvalue()
