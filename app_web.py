@@ -431,22 +431,125 @@ def _normalize_canbo_df_for_admin(df_cb):
     return df_out
 
 
-def _get_coso_suggestions(param_dir):
-    suggestions = ["990.1", "990.3", "990.5", "990.6", "990.7", "Cơ sở 1", "Cơ sở 2", "Toàn trung tâm"]
+def _extract_gl_ma_ten_map(base_dir, active_data_dir=None):
+    """Đọc bảng ánh xạ {TEN_DON_VI: MA_DON_VI} và danh sách mã/tên từ gl_tienmo."""
+    ma_list = []
+    ten_list = []
+    ten_to_ma = {}
+
+    def _clean_str(val):
+        if val is None:
+            return ""
+        s = str(val).strip()
+        return "" if s.lower() in ["nan", "none", "nat"] else s
+
+    candidate_gl_paths = []
+    if active_data_dir:
+        candidate_gl_paths.append(os.path.join(active_data_dir, "gl_tienmo.xlsx"))
+    candidate_gl_paths.append(os.path.join(SHARED_DATA_DIR, "gl_tienmo.xlsx"))
+    candidate_gl_paths.append(os.path.join(base_dir, "gl_tienmo.xlsx"))
+
+    gl_path_found = next((p for p in candidate_gl_paths if os.path.exists(p)), None)
+    if gl_path_found:
+        try:
+            df_gl = pd.read_excel(gl_path_found)
+            df_gl.columns = [str(c).strip() for c in df_gl.columns]
+            col_ma_dv = next(
+                (c for c in df_gl.columns if c.upper().replace("_", "").replace(" ", "") in ["MADONVI", "DONVI", "MACOSO", "MA"]),
+                None,
+            )
+            col_ten_dv = next(
+                (c for c in df_gl.columns if c.upper().replace("_", "").replace(" ", "") in ["TENDONVI", "TENCOSO", "COSO", "TEN"]),
+                None,
+            )
+
+            for _, r in df_gl.iterrows():
+                ma_val = _clean_str(r[col_ma_dv]) if col_ma_dv else ""
+                ten_val = _clean_str(r[col_ten_dv]) if col_ten_dv else ""
+
+                if ma_val and ma_val not in ma_list:
+                    ma_list.append(ma_val)
+                if ten_val and ten_val not in ten_list:
+                    ten_list.append(ten_val)
+                if ten_val and ma_val and ten_val not in ten_to_ma:
+                    ten_to_ma[ten_val] = ma_val
+        except Exception:
+            pass
+
+    return ma_list, ten_list, ten_to_ma
+
+
+def _get_coso_suggestions(base_dir, active_data_dir=None):
+    """Chỉ trả về TÊN các cơ sở / Hub / Chi nhánh (không trộn mã đơn vị vào)."""
+    param_dir = os.path.join(base_dir, "parameters")
+    suggestions = []
+
+    def _add_name(val):
+        s_v = "" if val is None else str(val).strip()
+        if s_v and s_v.lower() not in ["nan", "none", "nat"] and s_v not in suggestions:
+            suggestions.append(s_v)
+
+    _, gl_ten_list, _ = _extract_gl_ma_ten_map(base_dir, active_data_dir)
+    for t in gl_ten_list:
+        _add_name(t)
+
     path_coso = os.path.join(param_dir, "Thamso_coso.xlsx")
     if os.path.exists(path_coso):
         try:
             df_cs = pd.read_excel(path_coso)
             df_cs.columns = [str(c).strip() for c in df_cs.columns]
-            col_kho = next((c for c in df_cs.columns if "kho" in c.lower()), None)
-            if col_kho:
-                for val in df_cs[col_kho].dropna().astype(str).tolist():
-                    s_v = val.strip()
-                    if s_v and s_v not in suggestions:
-                        suggestions.append(s_v)
+            for col in df_cs.columns:
+                col_l = col.lower().replace("_", "").replace(" ", "")
+                if any(k in col_l for k in ["ten", "tên", "coso", "cơsở", "kho", "hub", "chinhanh", "chinhánh"]):
+                    if "ma" not in col_l and "mã" not in col_l:
+                        for val in df_cs[col].dropna().tolist():
+                            _add_name(val)
         except Exception:
             pass
+
+    path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
+    if os.path.exists(path_canbo):
+        try:
+            df_cb_tmp = pd.read_excel(path_canbo, dtype={"MaNV": str})
+            df_cb_tmp.columns = [str(c).strip() for c in df_cb_tmp.columns]
+            if "CoSo" in df_cb_tmp.columns:
+                for val in df_cb_tmp["CoSo"].dropna().tolist():
+                    _add_name(val)
+        except Exception:
+            pass
+
+    for fallback_name in ["Toàn trung tâm", "Cơ sở 1", "Cơ sở 2", "Hub NVC"]:
+        _add_name(fallback_name)
+
     return suggestions
+
+
+def _get_donvi_suggestions(base_dir, active_data_dir=None):
+    """Trả về danh sách MÃ đơn vị (990.1, 990.3, 150, 460...) từ gl_tienmo và Thamso_canbo."""
+    param_dir = os.path.join(base_dir, "parameters")
+    ma_suggestions = []
+
+    def _add_ma(val):
+        s_v = "" if val is None else str(val).strip()
+        if s_v and s_v.lower() not in ["nan", "none", "nat"] and s_v not in ma_suggestions:
+            ma_suggestions.append(s_v)
+
+    gl_ma_list, _, _ = _extract_gl_ma_ten_map(base_dir, active_data_dir)
+    for m in gl_ma_list:
+        _add_ma(m)
+
+    path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
+    if os.path.exists(path_canbo):
+        try:
+            df_cb_tmp = pd.read_excel(path_canbo, dtype={"MaNV": str})
+            df_cb_tmp.columns = [str(c).strip() for c in df_cb_tmp.columns]
+            if "DonVi" in df_cb_tmp.columns:
+                for val in df_cb_tmp["DonVi"].dropna().tolist():
+                    _add_ma(val)
+        except Exception:
+            pass
+
+    return ma_suggestions
 
 
 def _build_canbo_lookup(df_cb, exclude_admin=False):
@@ -1068,14 +1171,17 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
             all_ma_nv, all_nv_labels = _build_canbo_lookup(df_cb, exclude_admin=False)
             nv_only_ma, nv_only_labels = _build_canbo_lookup(df_cb, exclude_admin=True)
 
-            coso_choices = _get_coso_suggestions(param_dir)
+            coso_choices = _get_coso_suggestions(BASE_DIR, active_data_dir)
+            donvi_choices = _get_donvi_suggestions(BASE_DIR, active_data_dir)
+            _, _, ten_to_ma_gl = _extract_gl_ma_ten_map(BASE_DIR, active_data_dir)
+
             existing_roles = {
                 ("LĐ_HUB" if r.strip().upper() == "LD_HUB" else r.strip().upper())
                 for r in df_cb['NhomQuyen'].dropna().astype(str).tolist()
                 if r.strip()
             }
             role_choices = sorted(
-                list({"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "THỦ KHO", "LĐCN", "LĐTT", "KSV", "NV"} | existing_roles)
+                list({"ADMIN", "GIÁM ĐỐC", "LĐ_HUB", "LĐCN", "THỦ KHO", "LĐTT", "KSV", "NV"} | existing_roles)
             )
 
             # ==================== THÊM NHÂN VIÊN MỚI VÀO THAMSO_CANBO ====================
@@ -1088,13 +1194,13 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                         new_manv = st.text_input(
                             "🆔 Mã cán bộ (`MaNV`) *",
                             value="",
-                            placeholder="VD: 154123",
+                            placeholder="VD: 154123 hoặc 99905",
                         )
                     with add_r1_c2:
                         new_tennv = st.text_input(
                             "👤 Họ tên cán bộ (`TenNV`) *",
                             value="",
-                            placeholder="VD: Nguyễn Văn C",
+                            placeholder="VD: Lãnh đạo CN 150",
                         )
                     with add_r1_c3:
                         default_nv_idx = role_choices.index("NV") if "NV" in role_choices else 0
@@ -1106,26 +1212,31 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                         add_custom_quyen = st.text_input(
                             "Hoặc nhập tay `NhomQuyen` (nếu có):",
                             value="",
-                            placeholder="VD: THỦ KHO, NV, KSV, LĐ_HUB...",
+                            placeholder="VD: LĐCN, THỦ KHO, NV, KSV...",
                         )
 
                     add_r2_c1, add_r2_c2, add_r2_c3, add_r2_c4 = st.columns(4)
                     with add_r2_c1:
                         add_coso_preset = st.selectbox(
-                            "🏢 Chọn nhanh Cơ sở (`CoSo`):",
+                            "🏢 Chọn nhanh Cơ sở (Tên Hub/CN):",
                             ["-- Nhập/để trống --"] + coso_choices,
                             index=0,
                         )
                         add_coso_text = st.text_input(
-                            "Giá trị `CoSo`:",
+                            "Tên Cơ sở (`CoSo`):",
                             value="",
-                            placeholder="VD: Cơ sở 1 hoặc 990.1",
+                            placeholder="VD: Cơ sở 1 hoặc CN 150",
                         )
                     with add_r2_c2:
+                        add_donvi_preset = st.selectbox(
+                            "🏬 Chọn nhanh Mã Đơn vị (`DonVi`):",
+                            ["-- Nhập tay/để trống --"] + donvi_choices,
+                            index=0,
+                        )
                         add_donvi_text = st.text_input(
-                            "🏬 Đơn vị (`DonVi`):",
+                            "Mã Đơn vị (`DonVi`):",
                             value="",
-                            placeholder="VD: 990.1.GDV hoặc 990.1",
+                            placeholder="VD: 990.1, 990.3, 150, 460",
                         )
                     with add_r2_c3:
                         add_init_pass = st.text_input(
@@ -1141,7 +1252,7 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
 
                     add_note = st.text_input(
                         "📝 Ghi chú phát sinh:",
-                        value="Bổ sung nhân viên mới vào Thamso_canbo",
+                        value="Bổ sung nhân viên / Lãnh đạo CN vào Thamso_canbo",
                     )
 
                     submit_add_cb = st.form_submit_button(
@@ -1161,6 +1272,15 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                         if not final_add_coso and str(add_coso_text or "").strip():
                             final_add_coso = str(add_coso_text or "").strip()
 
+                        if str(add_donvi_text or "").strip():
+                            final_add_donvi = str(add_donvi_text or "").strip()
+                        elif add_donvi_preset != "-- Nhập tay/để trống --":
+                            final_add_donvi = str(add_donvi_preset or "").strip()
+                        elif final_add_coso in ten_to_ma_gl:
+                            final_add_donvi = ten_to_ma_gl[final_add_coso]
+                        else:
+                            final_add_donvi = ""
+
                         final_add_quyen = (
                             str(add_custom_quyen or "").strip().upper()
                             if str(add_custom_quyen or "").strip()
@@ -1170,8 +1290,9 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                             final_add_quyen = "LĐ_HUB"
                         elif final_add_quyen == "THU KHO":
                             final_add_quyen = "THỦ KHO"
+                        elif final_add_quyen == "LDCN":
+                            final_add_quyen = "LĐCN"
 
-                        final_add_donvi = str(add_donvi_text or "").strip()
                         clean_init_pass = str(add_init_pass or "").strip()
 
                         existing_manvs = {
@@ -1280,6 +1401,8 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                     cur_quyen = "LĐ_HUB"
                 elif cur_quyen == "THU KHO":
                     cur_quyen = "THỦ KHO"
+                elif cur_quyen == "LDCN":
+                    cur_quyen = "LĐCN"
                 cur_donvi = str(cur_row_match.iloc[0]['DonVi']).strip() if not cur_row_match.empty else ""
 
                 st.caption(f"Đang chọn: **{selected_edit_nv} - {cur_ten}**")
@@ -1287,6 +1410,10 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                 edit_coso_choices = list(coso_choices)
                 if cur_coso and cur_coso not in edit_coso_choices:
                     edit_coso_choices = [cur_coso] + edit_coso_choices
+
+                edit_donvi_choices = list(donvi_choices)
+                if cur_donvi and cur_donvi not in edit_donvi_choices:
+                    edit_donvi_choices = [cur_donvi] + edit_donvi_choices
 
                 edit_role_choices = list(role_choices)
                 if cur_quyen and cur_quyen not in edit_role_choices:
@@ -1296,18 +1423,24 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                     u_c1, u_c2, u_c3 = st.columns(3)
                     with u_c1:
                         sel_coso_preset = st.selectbox(
-                            "Chọn nhanh Cơ sở (`CoSo`):",
+                            "Chọn nhanh Cơ sở (Tên Hub/CN):",
                             ["-- Nhập/giữ giá trị tùy chỉnh --"] + edit_coso_choices,
                             index=0,
                         )
-                        new_coso_text = st.text_input("Giá trị `CoSo` áp dụng:", value=cur_coso)
+                        new_coso_text = st.text_input("Tên Cơ sở (`CoSo`) áp dụng:", value=cur_coso)
                     with u_c2:
                         default_role_idx = edit_role_choices.index(cur_quyen) if cur_quyen in edit_role_choices else 0
                         sel_quyen = st.selectbox("Nhóm quyền (`NhomQuyen`):", edit_role_choices, index=default_role_idx)
                         custom_quyen = st.text_input("Hoặc nhập tay `NhomQuyen` (nếu cần):", value="")
                     with u_c3:
-                        new_donvi_text = st.text_input("Đơn vị (`DonVi`, vd: 990.1 / 990.1.GDV):", value=cur_donvi)
-                        ly_do_info = st.text_input("Ghi chú cập nhật:", value="Cập nhật CoSo / NhomQuyen / DonVi")
+                        sel_donvi_preset = st.selectbox(
+                            "Chọn nhanh Mã Đơn vị (`DonVi`):",
+                            ["-- Nhập/giữ giá trị tùy chỉnh --"] + edit_donvi_choices,
+                            index=0,
+                        )
+                        new_donvi_text = st.text_input("Mã Đơn vị (`DonVi`, vd: 990.1 / 150 / 460):", value=cur_donvi)
+
+                    ly_do_info = st.text_input("Ghi chú cập nhật:", value="Cập nhật CoSo / NhomQuyen / DonVi")
 
                     submit_info_cb = st.form_submit_button("💾 Lưu cập nhật CoSo / NhomQuyen / DonVi", type="primary", use_container_width=True)
                     if submit_info_cb:
@@ -1319,7 +1452,15 @@ elif report_type == "🔐 Quản Trị Hệ Thống (Cấp Lại Mật Khẩu)":
                             final_quyen = "LĐ_HUB"
                         elif final_quyen == "THU KHO":
                             final_quyen = "THỦ KHO"
-                        final_donvi = new_donvi_text.strip()
+                        elif final_quyen == "LDCN":
+                            final_quyen = "LĐCN"
+
+                        if new_donvi_text.strip() and new_donvi_text.strip() != cur_donvi:
+                            final_donvi = new_donvi_text.strip()
+                        elif sel_donvi_preset != "-- Nhập/giữ giá trị tùy chỉnh --":
+                            final_donvi = sel_donvi_preset.strip()
+                        else:
+                            final_donvi = new_donvi_text.strip()
 
                         idx_u = df_cb[df_cb['MaNV'].astype(str).str.strip() == str(selected_edit_nv).strip()].index
                         if not idx_u.empty:
