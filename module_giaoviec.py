@@ -675,180 +675,528 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
         if st.session_state.get("kl_soan_saved_msg"):
             st.success(st.session_state["kl_soan_saved_msg"])
 # ==============================================================================
-# === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (CHỌN KẾT LUẬN & BỔ SUNG 5W+1H) =========
+# === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (3 LOẠI NGUỒN & KHỐI WHAT/WHY/WHERE/HOW) ===
 # ==============================================================================
+_WHAT_DEFAULT_LINES = [
+    "- ",
+    "- ",
+    "- ",
+    "- ",
+]
+
+_WHY_DEFAULT_LINES = [
+    "- ",
+    "- ",
+    "- ",
+]
+
+_WHERE_DEFAULT_LINES = [
+    "- ",
+    "- ",
+    "- ",
+]
+
+_HOW_DEFAULT_LINES = [
+    "- ",
+    "- ",
+    "- ",
+    "- ",
+    "- ",
+    "- ",
+]
+
+
+def _chuan_hoa_gach_dau_dong(raw_text, min_lines, prefix_title=""):
+    """Chuẩn hóa nội dung thành các dòng gạch đầu dòng ('- ...'), đảm bảo tối thiểu min_lines dòng."""
+    lines_out = []
+    if raw_text and str(raw_text).strip():
+        for raw_line in str(raw_text).splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            s = re.sub(r"^(?:[-*•+]\s*|\d{1,2}[\.\)\-:]\s*)+", "", s).strip()
+            if s:
+                lines_out.append(f"- {s}")
+            else:
+                lines_out.append("- ")
+
+    if not lines_out and prefix_title:
+        lines_out.append(f"- {prefix_title.strip()}")
+
+    while len(lines_out) < int(min_lines):
+        lines_out.append("- ")
+
+    return "\n".join(lines_out)
+
+
+def _set_gv_form_values(
+    selected_stt=1,
+    tieu_de="",
+    what_text="",
+    why_text="",
+    where_text="",
+    how_text="",
+    han_text="T+1 17:00",
+    nguoi_dv_hint="",
+    chu_tri_viec=None,
+    phong_nhan=None,
+    ma_dm_chuan="",
+    nguon_tao="",
+):
+    """Đặt giá trị chờ nạp vào Khối 1 TRƯỚC khi các widget được khởi tạo."""
+    st.session_state["gv_pending_form_values"] = {
+        "gv_selected_stt": int(selected_stt),
+        "gv_td_chot": str(tieu_de or "")[:160],
+        "gv_what_edit": _chuan_hoa_gach_dau_dong(what_text, 4),
+        "gv_why_edit": _chuan_hoa_gach_dau_dong(why_text, 3),
+        "gv_where_edit": _chuan_hoa_gach_dau_dong(where_text, 3),
+        "gv_how_edit": _chuan_hoa_gach_dau_dong(how_text, 6),
+        "gv_han": str(han_text or "T+1 17:00"),
+        "gv_nguoi_dv_goi_y": str(nguoi_dv_hint or ""),
+        "gv_ma_dm_chuan": str(ma_dm_chuan or ""),
+        "gv_nguon_tao": str(nguon_tao or ""),
+    }
+    if chu_tri_viec is not None:
+        st.session_state["gv_pending_form_values"]["gv_chutri_viec"] = chu_tri_viec
+    if phong_nhan is not None:
+        st.session_state["gv_pending_form_values"]["gv_phong_nhan"] = phong_nhan
+
+
+def _apply_pending_gv_form_values(nv_opts, phong_opts):
+    """Áp dụng các giá trị chờ vào st.session_state TRƯỚC khi tạo widget ở Khối 1."""
+    st.session_state.setdefault("gv_selected_stt", 1)
+    st.session_state.setdefault("gv_td_chot", "")
+    st.session_state.setdefault("gv_what_edit", "\n".join(_WHAT_DEFAULT_LINES))
+    st.session_state.setdefault("gv_why_edit", "\n".join(_WHY_DEFAULT_LINES))
+    st.session_state.setdefault("gv_where_edit", "\n".join(_WHERE_DEFAULT_LINES))
+    st.session_state.setdefault("gv_how_edit", "\n".join(_HOW_DEFAULT_LINES))
+    st.session_state.setdefault("gv_han", "T+1 17:00")
+    st.session_state.setdefault("gv_nguoi_dv_goi_y", "")
+    st.session_state.setdefault("gv_ma_dm_chuan", "")
+    st.session_state.setdefault("gv_nguon_tao", "")
+
+    if nv_opts and st.session_state.get("gv_chutri_viec") not in nv_opts:
+        st.session_state["gv_chutri_viec"] = nv_opts[0]
+    if phong_opts and st.session_state.get("gv_phong_nhan") not in phong_opts:
+        st.session_state["gv_phong_nhan"] = phong_opts[0]
+
+    pending = st.session_state.pop("gv_pending_form_values", None)
+    if isinstance(pending, dict):
+        for k, v in pending.items():
+            if k == "gv_chutri_viec" and nv_opts and v not in nv_opts:
+                continue
+            if k == "gv_phong_nhan" and phong_opts and v not in phong_opts:
+                continue
+            st.session_state[k] = v
+
+
 def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
-    """Đẩy dữ liệu của 1 đầu việc được chọn ở Khối 2 sang Khối 1 để bổ sung 5W+1H và giao việc."""
-    stt = item_obj.get("stt", 1)
+    """Loại 1 - Từ kết luận: đẩy dữ liệu đầu việc sang Khối 1 với What (4 ý), Why (3 ý), Where (3 ý), How (6 ý)."""
+    stt = int(item_obj.get("stt", 1) or 1)
     nd = str(item_obj.get("noi_dung", "") or "").strip()
     what_co_san = str(item_obj.get("what", "") or "").strip()
     why_co_san = str(item_obj.get("why", "") or "").strip()
+    where_co_san = str(item_obj.get("where", "") or "").strip()
     how_co_san = str(item_obj.get("how", "") or "").strip()
     nguoi_dv_co_san = str(item_obj.get("nguoi_dv", "") or "").strip()
     han_co_san = str(item_obj.get("thoi_han", "") or "").strip()
+    ma_kl = str(kl_row.get("MaKetLuan", "") or "").strip()
+    tieu_de_kl = str(kl_row.get("TieuDe", "") or "").strip()
 
-    st.session_state["gv_selected_stt"] = int(stt)
-    st.session_state["gv_td_chot"] = nd[:160]
-    st.session_state["gv_what_edit"] = (
-        what_co_san
-        or f"1. Thực hiện nội dung kết luận (Mục {stt}): {nd}\n2. Lập đầu ra / hồ sơ / báo cáo kết quả."
-    )
-    st.session_state["gv_why_edit"] = (
-        why_co_san
-        or f"1. Căn cứ kết luận {kl_row.get('MaKetLuan', '')} — {kl_row.get('TieuDe', '')}.\n2. Triển khai chỉ đạo của người chủ trì cuộc họp."
-    )
-    st.session_state["gv_how_edit"] = (
-        how_co_san
-        or "1. Rà soát phạm vi, số liệu và đầu mối.\n2. Xây dựng phương án / dự thảo triển khai.\n3. Phối hợp rà soát chéo các đơn vị liên quan.\n4. Trình phê duyệt và tổ chức thực hiện."
-    )
-    st.session_state["gv_han"] = han_co_san or "T+1 17:00"
-    st.session_state["gv_nguoi_dv_goi_y"] = nguoi_dv_co_san
+    what_seed = what_co_san or "\n".join([
+        f"Thực hiện đầu việc kết luận (STT {stt}): {nd}",
+        "Hoàn thiện đầu ra / sản phẩm bàn giao theo yêu cầu chỉ đạo",
+        "Tổng hợp số liệu / hồ sơ minh chứng phục vụ báo cáo",
+        "Báo cáo kết quả hoàn thành cho người giao việc",
+    ])
+    why_seed = why_co_san or "\n".join([
+        f"Căn cứ kết luận / biên bản {ma_kl} — {tieu_de_kl}".strip(" —"),
+        "Triển khai kịp thời chỉ đạo của người chủ trì cuộc họp",
+        "Đảm bảo tính thống nhất, đúng quy định và tiến độ chung",
+    ])
+    where_seed = where_co_san or "\n".join([
+        nguoi_dv_co_san or "Đơn vị / Đầu mối thực hiện được phân công",
+        "Các phòng ban / Hub / Chi nhánh / PGD liên quan (nếu có)",
+        "Hệ thống quản trị kết luận & giao việc / hồ sơ lưu trữ",
+    ])
+    how_seed = how_co_san or "\n".join([
+        "Tiếp nhận và rà soát phạm vi, dữ liệu, quy định liên quan",
+        "Xác định đầu mối phối hợp và phân công nhiệm vụ cụ thể",
+        "Triển khai thực hiện từng phần việc theo mốc thời gian",
+        "Kiểm tra, đối soát chất lượng và xử lý vướng mắc phát sinh",
+        "Tổng hợp dự thảo / sản phẩm hoàn chỉnh để rà soát",
+        "Trình duyệt / bàn giao kết quả đúng hạn quy định",
+    ])
 
+    matched_nv = None
+    matched_phong = None
     if nguoi_dv_co_san:
         low_hint = nguoi_dv_co_san.lower()
         for ma in nv_opts:
             if ma.lower() in low_hint:
-                st.session_state["gv_chutri_viec"] = ma
+                matched_nv = ma
                 break
         for ph in phong_opts:
             if ph.lower() in low_hint:
-                st.session_state["gv_phong_nhan"] = ph
+                matched_phong = ph
                 break
+
+    _set_gv_form_values(
+        selected_stt=stt,
+        tieu_de=nd[:160],
+        what_text=what_seed,
+        why_text=why_seed,
+        where_text=where_seed,
+        how_text=how_seed,
+        han_text=han_co_san or "T+1 17:00",
+        nguoi_dv_hint=nguoi_dv_co_san,
+        chu_tri_viec=matched_nv,
+        phong_nhan=matched_phong,
+        ma_dm_chuan="",
+        nguon_tao=f"1 - Từ kết luận {ma_kl} — STT {stt}",
+    )
+
+
+def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts):
+    """Loại 2 - Từ công việc thường xuyên theo chức năng nhiệm vụ từ bảng tham số."""
+    ma_dm = str(row_dm.get("MaDanhMucChuan", "") or row_dm.get("MaDauViec", "") or row_dm.get("Ma", "") or "DM_CHUAN").strip()
+    ten_viec = str(
+        row_dm.get("TieuDeViec")
+        or row_dm.get("TenDauViec")
+        or row_dm.get("ChucNangNhiemVu")
+        or row_dm.get("TenCongViec")
+        or ma_dm
+    ).strip()
+
+    what_raw = str(row_dm.get("What_Chuan") or row_dm.get("What") or row_dm.get("MucTieu") or "").strip()
+    why_raw = str(row_dm.get("Why_Chuan") or row_dm.get("Why") or row_dm.get("CanCu") or "").strip()
+    where_raw = str(row_dm.get("Where_Chuan") or row_dm.get("Where") or row_dm.get("PhamVi") or "").strip()
+    how_raw = str(row_dm.get("How_Chuan") or row_dm.get("How") or row_dm.get("CachThuc") or "").strip()
+    han_raw = str(row_dm.get("HanHoanThanh") or row_dm.get("ThoiHan") or row_dm.get("TanSuat") or "T+1 17:00").strip()
+    phong_raw = str(row_dm.get("PhongNhan") or row_dm.get("Phong") or row_dm.get("DonVi") or "").strip()
+    nv_raw = str(row_dm.get("MaNV_ChuTri") or row_dm.get("ChuTri") or "").strip()
+
+    if df_pc is not None and not df_pc.empty and "MaDanhMucChuan" in df_pc.columns:
+        pc_match = df_pc[df_pc["MaDanhMucChuan"].astype(str).str.strip() == ma_dm]
+        if not pc_match.empty:
+            r_pc = pc_match.iloc[0]
+            if not phong_raw:
+                phong_raw = str(r_pc.get("PhongNhan") or r_pc.get("Phong") or "").strip()
+            if not nv_raw:
+                nv_raw = str(r_pc.get("MaNV_ChuTri") or r_pc.get("ChuTri") or "").strip()
+            if not han_raw:
+                han_raw = str(r_pc.get("HanHoanThanh") or r_pc.get("ThoiHan") or "").strip()
+
+    what_seed = what_raw or "\n".join([
+        f"Thực hiện công việc thường xuyên theo chức năng nhiệm vụ: {ten_viec}",
+        "Đảm bảo đầy đủ chỉ tiêu, số liệu và biểu mẫu theo quy định",
+        "Phát hiện sớm sai lệch, bất thường trong quá trình vận hành",
+        "Báo cáo định kỳ / đột xuất đầy đủ, chính xác",
+    ])
+    why_seed = why_raw or "\n".join([
+        f"Thực hiện chức năng nhiệm vụ thường xuyên ({ma_dm})",
+        "Duy trì kỷ cương, an toàn và thông suốt hoạt động nghiệp vụ",
+        "Đáp ứng yêu cầu quản trị, kiểm soát và báo cáo theo quy định",
+    ])
+    where_seed = where_raw or "\n".join([
+        phong_raw or "Phòng / Đơn vị thực hiện theo chức năng nhiệm vụ",
+        "Các bộ phận / điểm giao dịch / Hub liên quan",
+        "Hệ thống nghiệp vụ & sổ/báo cáo lưu trữ",
+    ])
+    how_seed = how_raw or "\n".join([
+        "Thu thập, kiểm tra tính đầy đủ và hợp lệ của dữ liệu/hồ sơ đầu vào",
+        "Thực hiện nghiệp vụ / xử lý theo đúng quy trình chuẩn",
+        "Đối chiếu số liệu / kiểm soát chéo trước khi tổng hợp",
+        "Ghi nhận, cảnh báo và xử lý các điểm tồn đọng/phát sinh",
+        "Lập báo cáo / biên bản / hồ sơ hoàn thiện theo biểu mẫu",
+        "Trình / gửi kết quả và lưu trữ đúng thời hạn quy định",
+    ])
+
+    matched_nv = nv_raw if nv_raw in nv_opts else None
+    matched_phong = phong_raw if phong_raw in phong_opts else None
+
+    _set_gv_form_values(
+        selected_stt=1,
+        tieu_de=ten_viec[:160],
+        what_text=what_seed,
+        why_text=why_seed,
+        where_text=where_seed,
+        how_text=how_seed,
+        han_text=han_raw or "T+1 17:00",
+        nguoi_dv_hint=f"Mã danh mục: {ma_dm}" + (f" | Phòng: {phong_raw}" if phong_raw else ""),
+        chu_tri_viec=matched_nv,
+        phong_nhan=matched_phong,
+        ma_dm_chuan=ma_dm,
+        nguon_tao=f"2 - Công việc thường xuyên ({ma_dm})",
+    )
+
+
+def _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts):
+    """Loại 3 - Nhập mới công việc phát sinh với khung What (4 ý), Why (3 ý), Where (3 ý), How (6 ý)."""
+    _set_gv_form_values(
+        selected_stt=1,
+        tieu_de="",
+        what_text="\n".join(_WHAT_DEFAULT_LINES),
+        why_text="\n".join(_WHY_DEFAULT_LINES),
+        where_text="\n".join(_WHERE_DEFAULT_LINES),
+        how_text="\n".join(_HOW_DEFAULT_LINES),
+        han_text="T+1 17:00",
+        nguoi_dv_hint="Công việc phát sinh nhập mới — điền chi tiết What / Why / Where / How theo từng gạch đầu dòng.",
+        chu_tri_viec=nv_opts[0] if nv_opts else None,
+        phong_nhan=phong_opts[0] if phong_opts else None,
+        ma_dm_chuan="",
+        nguon_tao="3 - Nhập mới công việc phát sinh",
+    )
 
 
 def _render_che_do_giao_viec(
     df_kl, df_dv, p_luu, pending_sync_dir, nv_opts, nv_labels, phong_opts,
     df_cb_gv, goi_y_ptp, goi_y_tp, goi_y_pgd, goi_y_gd,
+    df_dm=None, df_pc=None,
 ):
-    """Chế độ 2: Giao việc từ kết luận đã lưu (Khối 1 mặc định STT 1, Khối 2 hiển thị 1..hết để bấm chọn)."""
-    if df_kl is None or df_kl.empty:
-        st.warning(
-            "Chưa có Kết luận nào được lưu. Vui lòng chuyển sang chế độ "
-            "**1 - Soạn thảo kết luận** để tạo và lưu kết luận trước."
-        )
-        return
-
-    st.markdown("#### Chọn Kết luận đã lưu để triển khai giao việc")
-    f1, f2 = st.columns([1.4, 1])
-    kw_kl = f1.text_input(
-        "🔍 Tìm kết luận (mã, tiêu đề, nội dung):",
-        value="",
-        placeholder="Nhập từ khóa lọc kết luận...",
-        key="gv_mode2_search_kl",
-    ).strip().lower()
-
-    df_kl_view = df_kl.copy()
-    if kw_kl:
-        mask_k = (
-            df_kl_view["MaKetLuan"].astype(str).str.lower().str.contains(kw_kl, na=False)
-            | df_kl_view["SoHieu"].astype(str).str.lower().str.contains(kw_kl, na=False)
-            | df_kl_view["TieuDe"].astype(str).str.lower().str.contains(kw_kl, na=False)
-            | df_kl_view["NoiDungKetLuan"].astype(str).str.lower().str.contains(kw_kl, na=False)
-        )
-        df_kl_view = df_kl_view[mask_k]
-
-    if df_kl_view.empty:
-        st.warning("Không tìm thấy kết luận phù hợp.")
-        return
-
-    kl_opts = [
-        (idx, f"{r.get('MaKetLuan', '')} | {r.get('NgayHop', '')} — {r.get('TieuDe', '')}")
-        for idx, r in df_kl_view.iterrows()
-    ]
-    picked_idx = f2.selectbox(
-        "Kết luận cần giao việc",
-        options=[x[0] for x in kl_opts],
-        format_func=lambda i: dict(kl_opts)[i],
-        key="gv_mode2_pick_kl",
+    """
+    Chế độ 2: Giao việc gồm 3 loại nguồn:
+      1 - Từ kết luận
+      2 - Từ các công việc thường xuyên theo chức năng nhiệm vụ (bảng tham số)
+      3 - Từ nhập mới với các công việc phát sinh
+    Khối 1 hỗ trợ nhập/bổ sung What (4 ý), Why (3 ý), Where (3 ý), How (6 ý) dạng gạch đầu dòng.
+    """
+    loai_giao_viec = st.radio(
+        "Chọn loại giao việc:",
+        [
+            "1 - Từ kết luận",
+            "2 - Từ công việc thường xuyên (Chức năng nhiệm vụ)",
+            "3 - Từ nhập mới (Công việc phát sinh)",
+        ],
+        horizontal=True,
+        key="gv_loai_nguon_radio",
     )
-    row_kl = df_kl.loc[picked_idx]
-    ma_kl_cur = str(row_kl.get("MaKetLuan", "") or "")
-    chu_tri_hop_kl = str(row_kl.get("NguoiGiaoViec", "") or "")
-    if chu_tri_hop_kl not in nv_opts:
-        chu_tri_hop_kl = nv_opts[0]
+    st.markdown("---")
 
-    items_kl = _parse_ketluan_items(row_kl)
-    if not items_kl:
-        st.warning("Kết luận này chưa có danh sách đầu việc chi tiết.")
-        return
+    ma_kl_cur = ""
+    chu_tri_hop_kl = nv_opts[0] if nv_opts else "NV_001"
+    items_kl = []
+    row_kl_selected = pd.Series(dtype=object)
 
-    if st.session_state.get("gv_active_ma_kl") != ma_kl_cur:
-        st.session_state["gv_active_ma_kl"] = ma_kl_cur
-        _nap_dau_viec_tu_kl_sang_khoi1(items_kl[0], row_kl, nv_opts, phong_opts)
+    if loai_giao_viec.startswith("1"):
+        if df_kl is None or df_kl.empty:
+            st.warning(
+                "Chưa có Kết luận nào được lưu. Bạn có thể chuyển sang tab **Soạn thảo Kết luận & Giao việc** "
+                "để tạo kết luận, hoặc chọn **2 - Từ công việc thường xuyên** / **3 - Từ nhập mới (Công việc phát sinh)**."
+            )
+            return
 
-    st.session_state.setdefault("gv_selected_stt", int(items_kl[0].get("stt", 1)))
-    st.session_state.setdefault("gv_td_chot", str(items_kl[0].get("noi_dung", ""))[:160])
-    st.session_state.setdefault("gv_what_edit", "")
-    st.session_state.setdefault("gv_why_edit", "")
-    st.session_state.setdefault("gv_how_edit", "")
-    st.session_state.setdefault("gv_han", "T+1 17:00")
-    st.session_state.setdefault("gv_nguoi_dv_goi_y", "")
+        st.markdown("#### Chọn Kết luận đã lưu để triển khai giao việc")
+        f1, f2 = st.columns([1.4, 1])
+        kw_kl = f1.text_input(
+            "🔍 Tìm kết luận (mã, tiêu đề, nội dung):",
+            value="",
+            placeholder="Nhập từ khóa lọc kết luận...",
+            key="gv_mode2_search_kl",
+        ).strip().lower()
+
+        df_kl_view = df_kl.copy()
+        if kw_kl:
+            mask_k = (
+                df_kl_view["MaKetLuan"].astype(str).str.lower().str.contains(kw_kl, na=False)
+                | df_kl_view["SoHieu"].astype(str).str.lower().str.contains(kw_kl, na=False)
+                | df_kl_view["TieuDe"].astype(str).str.lower().str.contains(kw_kl, na=False)
+                | df_kl_view["NoiDungKetLuan"].astype(str).str.lower().str.contains(kw_kl, na=False)
+            )
+            df_kl_view = df_kl_view[mask_k]
+
+        if df_kl_view.empty:
+            st.warning("Không tìm thấy kết luận phù hợp.")
+            return
+
+        kl_opts = [
+            (idx, f"{r.get('MaKetLuan', '')} | {r.get('NgayHop', '')} — {r.get('TieuDe', '')}")
+            for idx, r in df_kl_view.iterrows()
+        ]
+        picked_idx = f2.selectbox(
+            "Kết luận cần giao việc",
+            options=[x[0] for x in kl_opts],
+            format_func=lambda i: dict(kl_opts)[i],
+            key="gv_mode2_pick_kl",
+        )
+        row_kl_selected = df_kl.loc[picked_idx]
+        ma_kl_cur = str(row_kl_selected.get("MaKetLuan", "") or "")
+        chu_tri_hop_kl = str(row_kl_selected.get("NguoiGiaoViec", "") or "")
+        if chu_tri_hop_kl not in nv_opts:
+            chu_tri_hop_kl = nv_opts[0]
+
+        items_kl = _parse_ketluan_items(row_kl_selected)
+        if not items_kl:
+            st.warning("Kết luận này chưa có danh sách đầu việc chi tiết.")
+            return
+
+        if st.session_state.get("gv_active_source_mode") != "KL" or st.session_state.get("gv_active_ma_kl") != ma_kl_cur:
+            st.session_state["gv_active_source_mode"] = "KL"
+            st.session_state["gv_active_ma_kl"] = ma_kl_cur
+            _nap_dau_viec_tu_kl_sang_khoi1(items_kl[0], row_kl_selected, nv_opts, phong_opts)
+
+    elif loai_giao_viec.startswith("2"):
+        st.markdown("#### Chọn Công việc thường xuyên theo chức năng nhiệm vụ (từ bảng tham số)")
+        if df_dm is None or df_dm.empty:
+            st.warning(
+                "Chưa tìm thấy bảng tham số danh mục đầu việc (`Thamso_daumuc_giaoviec.xlsx` / `Thamso_giaoviec.xlsx`). "
+                "Bạn vẫn có thể chọn **3 - Từ nhập mới (Công việc phát sinh)** để nhập trực tiếp."
+            )
+            return
+
+        dm_search_col1, dm_search_col2 = st.columns([1.4, 1])
+        kw_dm = dm_search_col1.text_input(
+            "🔍 Tìm công việc / chức năng nhiệm vụ:",
+            value="",
+            placeholder="Nhập mã danh mục hoặc tên công việc thường xuyên...",
+            key="gv_mode2_search_dm",
+        ).strip().lower()
+
+        df_dm_view = df_dm.copy()
+        if kw_dm:
+            mask_dm = pd.Series(False, index=df_dm_view.index)
+            for c in df_dm_view.columns:
+                mask_dm = mask_dm | df_dm_view[c].astype(str).str.lower().str.contains(kw_dm, na=False)
+            df_dm_view = df_dm_view[mask_dm]
+
+        if df_dm_view.empty:
+            st.warning("Không tìm thấy đầu việc thường xuyên phù hợp.")
+            return
+
+        dm_options = []
+        for idx_d, r_d in df_dm_view.iterrows():
+            ma_d = str(r_d.get("MaDanhMucChuan") or r_d.get("MaDauViec") or r_d.get("Ma") or f"DM_{idx_d+1}").strip()
+            ten_d = str(
+                r_d.get("TieuDeViec")
+                or r_d.get("TenDauViec")
+                or r_d.get("ChucNangNhiemVu")
+                or r_d.get("TenCongViec")
+                or ma_d
+            ).strip()
+            dm_options.append((idx_d, f"{ma_d} — {ten_d}"))
+
+        picked_dm_idx = dm_search_col2.selectbox(
+            "Đầu việc thường xuyên từ tham số",
+            options=[x[0] for x in dm_options],
+            format_func=lambda i: dict(dm_options)[i],
+            key="gv_mode2_pick_dm",
+        )
+        row_dm_sel = df_dm.loc[picked_dm_idx]
+        ma_dm_sel = str(row_dm_sel.get("MaDanhMucChuan") or row_dm_sel.get("MaDauViec") or row_dm_sel.get("Ma") or picked_dm_idx).strip()
+
+        if st.session_state.get("gv_active_source_mode") != "THUONG_XUYEN" or st.session_state.get("gv_active_ma_dm") != ma_dm_sel:
+            st.session_state["gv_active_source_mode"] = "THUONG_XUYEN"
+            st.session_state["gv_active_ma_dm"] = ma_dm_sel
+            _nap_dau_viec_tu_thamso_sang_khoi1(row_dm_sel, df_pc, nv_opts, phong_opts)
+
+    else:
+        st.markdown("#### Nhập mới Công việc phát sinh")
+        if st.session_state.get("gv_active_source_mode") != "PHAT_SINH":
+            st.session_state["gv_active_source_mode"] = "PHAT_SINH"
+            _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts)
+
+        if st.button("🧹 Xóa trắng khung nhập công việc phát sinh mới", key="gv_btn_clear_new_task"):
+            _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts)
+            st.rerun()
+
+    _apply_pending_gv_form_values(nv_opts, phong_opts)
 
     col_k1, col_k2 = st.columns([1.15, 0.85], gap="large")
 
     with col_k2:
-        st.markdown("#### Khối 2: Văn bản kết luận (Từ 1 đến hết — Bấm chọn đầu việc để giao)")
-        raw_ngay_hop = str(row_kl.get("NgayHop") or date.today().strftime("%Y-%m-%d"))[:10]
-        try:
-            ngay_hop_parsed = datetime.strptime(raw_ngay_hop, "%Y-%m-%d").date()
-        except ValueError:
-            ngay_hop_parsed = date.today()
+        if loai_giao_viec.startswith("1"):
+            st.markdown("#### Khối 2: Văn bản kết luận (Từ 1 đến hết — Bấm chọn đầu việc để giao)")
+            raw_ngay_hop = str(row_kl_selected.get("NgayHop") or date.today().strftime("%Y-%m-%d"))[:10]
+            try:
+                ngay_hop_parsed = datetime.strptime(raw_ngay_hop, "%Y-%m-%d").date()
+            except ValueError:
+                ngay_hop_parsed = date.today()
 
-        vb_full_text = _build_vanban_text(
-            so_hieu=row_kl.get("SoHieu") or ma_kl_cur,
-            ngay_hop=ngay_hop_parsed,
-            tieu_de=row_kl.get("TieuDe", ""),
-            nguoi_giao=nv_labels.get(chu_tri_hop_kl, chu_tri_hop_kl),
-            thu_ky=row_kl.get("ThuKy", ""),
-            items_list=items_kl,
-        )
-        st.text_area(
-            "Nội dung văn bản kết luận",
-            value=vb_full_text,
-            height=260,
-            disabled=True,
-            key="gv_mode2_preview_vb",
-        )
+            vb_full_text = _build_vanban_text(
+                so_hieu=row_kl_selected.get("SoHieu") or ma_kl_cur,
+                ngay_hop=ngay_hop_parsed,
+                tieu_de=row_kl_selected.get("TieuDe", ""),
+                nguoi_giao=nv_labels.get(chu_tri_hop_kl, chu_tri_hop_kl),
+                thu_ky=row_kl_selected.get("ThuKy", ""),
+                items_list=items_kl,
+            )
+            st.text_area(
+                "Nội dung văn bản kết luận",
+                value=vb_full_text,
+                height=260,
+                disabled=True,
+                key="gv_mode2_preview_vb",
+            )
 
-        st.markdown("**Chọn đầu việc bên dưới để chuyển sang Khối 1 nhập bổ sung What / Why / How:**")
-        da_giao_titles = set()
-        if not df_dv.empty and "MaKetLuan" in df_dv.columns:
-            dv_of_kl = df_dv[df_dv["MaKetLuan"].astype(str) == ma_kl_cur]
-            da_giao_titles = {
-                str(t).strip().lower()
-                for t in dv_of_kl["TieuDeViec"].tolist()
-                if str(t).strip()
-            }
+            st.markdown("**Chọn đầu việc bên dưới để chuyển sang Khối 1 nhập bổ sung What / Why / Where / How:**")
+            da_giao_titles = set()
+            if not df_dv.empty and "MaKetLuan" in df_dv.columns:
+                dv_of_kl = df_dv[df_dv["MaKetLuan"].astype(str) == ma_kl_cur]
+                da_giao_titles = {
+                    str(t).strip().lower()
+                    for t in dv_of_kl["TieuDeViec"].tolist()
+                    if str(t).strip()
+                }
 
-        for it in items_kl:
-            stt_i = int(it.get("stt", 1))
-            nd_i = str(it.get("noi_dung", "") or "")
-            is_active = int(st.session_state.get("gv_selected_stt", 1)) == stt_i
-            is_done = nd_i[:160].strip().lower() in da_giao_titles
-            badge = "✅ Đã giao" if is_done else ("👉 Đang chọn" if is_active else "⏳ Chờ giao")
-            btn_label = f"[{badge}] STT {stt_i}: {nd_i[:75]}{'...' if len(nd_i) > 75 else ''}"
-            if st.button(
-                btn_label,
-                type="primary" if is_active else "secondary",
-                use_container_width=True,
-                key=f"gv_pick_item_btn_{ma_kl_cur}_{stt_i}",
-            ):
-                _nap_dau_viec_tu_kl_sang_khoi1(it, row_kl, nv_opts, phong_opts)
-                st.rerun()
+            for it in items_kl:
+                stt_i = int(it.get("stt", 1))
+                nd_i = str(it.get("noi_dung", "") or "")
+                is_active = int(st.session_state.get("gv_selected_stt", 1)) == stt_i
+                is_done = nd_i[:160].strip().lower() in da_giao_titles
+                badge = "✅ Đã giao" if is_done else ("👉 Đang chọn" if is_active else "⏳ Chờ giao")
+                btn_label = f"[{badge}] STT {stt_i}: {nd_i[:75]}{'...' if len(nd_i) > 75 else ''}"
+                if st.button(
+                    btn_label,
+                    type="primary" if is_active else "secondary",
+                    use_container_width=True,
+                    key=f"gv_pick_item_btn_{ma_kl_cur}_{stt_i}",
+                ):
+                    _nap_dau_viec_tu_kl_sang_khoi1(it, row_kl_selected, nv_opts, phong_opts)
+                    st.rerun()
+
+        elif loai_giao_viec.startswith("2"):
+            st.markdown("#### Khối 2: Danh mục công việc thường xuyên (Bảng tham số)")
+            if df_dm is not None and not df_dm.empty:
+                st.dataframe(df_dm, use_container_width=True, hide_index=True, height=340)
+            else:
+                st.info("Chưa có dữ liệu tham số công việc thường xuyên.")
+
+        else:
+            st.markdown("#### Khối 2: Tóm tắt cấu trúc giao việc phát sinh")
+            st.info(
+                "• **What**: 4 gạch đầu dòng\n"
+                "• **Why**: 3 gạch đầu dòng\n"
+                "• **Where**: 3 gạch đầu dòng\n"
+                "• **How**: 6 gạch đầu dòng"
+            )
+            st.text_area(
+                "Xem nhanh nội dung đang soạn",
+                value=(
+                    f"Tên đầu việc: {st.session_state.get('gv_td_chot', '') or '—'}\n"
+                    f"Hạn hoàn thành: {st.session_state.get('gv_han', '') or '—'}\n\n"
+                    f"[What - 4 ý]\n{st.session_state.get('gv_what_edit', '')}\n\n"
+                    f"[Why - 3 ý]\n{st.session_state.get('gv_why_edit', '')}\n\n"
+                    f"[Where - 3 ý]\n{st.session_state.get('gv_where_edit', '')}\n\n"
+                    f"[How - 6 ý]\n{st.session_state.get('gv_how_edit', '')}"
+                ),
+                height=340,
+                disabled=True,
+                key="gv_mode2_preview_new_task",
+            )
 
     with col_k1:
         cur_stt = int(st.session_state.get("gv_selected_stt", 1))
-        st.markdown(f"#### Khối 1: Chi tiết giao việc — Mặc định STT {cur_stt}")
+        st.markdown(f"#### Khối 1: Chi tiết giao việc ({st.session_state.get('gv_nguon_tao') or loai_giao_viec})")
         if st.session_state.get("gv_nguoi_dv_goi_y"):
-            st.info(
-                f"📌 Ghi chú từ kết luận: **Người/ĐV thực hiện:** `{st.session_state['gv_nguoi_dv_goi_y']}` "
-                f"| **Hạn:** `{st.session_state.get('gv_han', '')}`"
-            )
+            st.info(f"📌 Ghi chú nguồn: **{st.session_state['gv_nguoi_dv_goi_y']}** | **Hạn:** `{st.session_state.get('gv_han', '')}`")
 
         tieu_de_viec = st.text_input("Tên đầu việc giao", key="gv_td_chot")
-        what_chuan = st.text_area("What (Nội dung / Đầu ra cần đạt)", height=85, key="gv_what_edit")
-        why_chuan = st.text_area("Why (Căn cứ / Mục tiêu / Lý do)", height=80, key="gv_why_edit")
-        how_chuan = st.text_area("How (Các bước thực hiện)", height=95, key="gv_how_edit")
+
+        st.caption("Mỗi dòng bắt đầu bằng `- ` (xuống dòng bình thường bằng `Enter`): **What (4 ý)**, **Why (3 ý)**, **Where (3 ý)**, **How (6 ý)**.")
+        what_chuan = st.text_area("What (4 ý — Nội dung / Đầu ra cần đạt)", height=115, key="gv_what_edit")
+        why_chuan = st.text_area("Why (3 ý — Căn cứ / Mục tiêu / Lý do)", height=95, key="gv_why_edit")
+        where_chuan = st.text_area("Where (3 ý — Phạm vi / Địa điểm / Đơn vị / Hệ thống áp dụng)", height=95, key="gv_where_edit")
+        how_chuan = st.text_area("How (6 ý — Các bước triển khai thực hiện)", height=155, key="gv_how_edit")
 
         kieu_giao = st.selectbox(
             "Kiểu giao việc",
@@ -955,19 +1303,27 @@ def _render_che_do_giao_viec(
                 is_straight = kieu_phe_duyet.startswith("Trình thẳng")
                 chuoi_str = f"Chủ trì họp: {chu_tri_hop_kl}" if is_straight else " -> ".join(chuoi_dich_danh)
 
+                what_clean = _chuan_hoa_gach_dau_dong(what_chuan, 4)
+                why_clean = _chuan_hoa_gach_dau_dong(why_chuan, 3)
+                where_clean = _chuan_hoa_gach_dau_dong(where_chuan, 3)
+                how_clean = _chuan_hoa_gach_dau_dong(how_chuan, 6)
+
+                # Đưa Where vào How_Chuan / How_CuTheHoa để tương thích sẵn với schema bảng hiện có nếu chưa thêm cột Where riêng
+                how_luu_full = f"{how_clean}\n\n[Where]\n{where_clean}".strip()
+
                 new_dv_row = {
                     "MaDauViecHeThong": f"DV-{datetime.now().strftime('%y%m%d')}-{uuid.uuid4().hex[:4].upper()}",
                     "MaKetLuan": ma_kl_cur,
-                    "MaDanhMucChuan": "",
-                    "NguonTao": f"Kết luận {ma_kl_cur} — STT {cur_stt}",
+                    "MaDanhMucChuan": str(st.session_state.get("gv_ma_dm_chuan", "") or ""),
+                    "NguonTao": str(st.session_state.get("gv_nguon_tao", "") or loai_giao_viec),
                     "KieuGiao": kieu_giao,
                     "TieuDeViec": tieu_de_viec.strip(),
-                    "What_Chuan": what_chuan.strip(),
-                    "What_CuTheHoa": what_chuan.strip() if is_ca_nhan else "",
-                    "Why_Chuan": why_chuan.strip(),
-                    "Why_CuTheHoa": why_chuan.strip() if is_ca_nhan else "",
-                    "How_Chuan": how_chuan.strip(),
-                    "How_CuTheHoa": how_chuan.strip() if is_ca_nhan else "",
+                    "What_Chuan": what_clean,
+                    "What_CuTheHoa": what_clean if is_ca_nhan else "",
+                    "Why_Chuan": why_clean,
+                    "Why_CuTheHoa": why_clean if is_ca_nhan else "",
+                    "How_Chuan": how_luu_full,
+                    "How_CuTheHoa": how_luu_full if is_ca_nhan else "",
                     "PhongNhan": phong_nhan,
                     "MaNV_ChuTri": chu_tri_viec,
                     "DS_PhoiHop": ";".join(phoi_hop_chon),
@@ -991,20 +1347,22 @@ def _render_che_do_giao_viec(
                 )
                 ok, saved_p = _save_luu_giaoviec(p_luu, pending_sync_dir, df_kl, df_dv_updated)
 
-                next_items = [x for x in items_kl if int(x.get("stt", 0)) > cur_stt]
-                if next_items:
-                    _nap_dau_viec_tu_kl_sang_khoi1(next_items[0], row_kl, nv_opts, phong_opts)
+                if loai_giao_viec.startswith("1"):
+                    next_items = [x for x in items_kl if int(x.get("stt", 0)) > cur_stt]
+                    if next_items:
+                        _nap_dau_viec_tu_kl_sang_khoi1(next_items[0], row_kl_selected, nv_opts, phong_opts)
+                elif loai_giao_viec.startswith("3"):
+                    _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts)
 
                 st.session_state["gv_mode2_saved_msg"] = (
                     f"⚠️ Excel đang mở, đã lưu tạm giao việc tại `{saved_p}`."
                     if not ok
-                    else f"✅ Đã lưu giao việc **STT {cur_stt}** (`{new_dv_row['MaDauViecHeThong']}`) và chuyển tới **{nv_labels.get(nguoi_duyet_dau, nguoi_duyet_dau)}**."
+                    else f"✅ Đã lưu giao việc (`{new_dv_row['MaDauViecHeThong']}`) và chuyển tới **{nv_labels.get(nguoi_duyet_dau, nguoi_duyet_dau)}**."
                 )
                 st.rerun()
 
         if st.session_state.get("gv_mode2_saved_msg"):
             st.success(st.session_state["gv_mode2_saved_msg"])
-
 
 # ==============================================================================
 # === KHỐI 4: DANH SÁCH PHÂN QUYỀN, PHÊ DUYỆT, KHO VĂN BẢN & ENTRYPOINT =====
