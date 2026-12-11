@@ -392,6 +392,48 @@ def _mo_khoi_dinh_huong_5w1h():
         st.session_state["kl_soan_warn"] = ""
 
 
+def _set_soan_form_fields(
+    stt_val=1,
+    noi_dung="",
+    what="",
+    why="",
+    how="",
+    nguoi_dv="",
+    thoihan="",
+    show_5w1h=False,
+):
+    """Lưu giá trị chờ áp dụng vào form soạn thảo để nạp TRƯỚC khi các widget được khởi tạo."""
+    st.session_state["kl_pending_form_values"] = {
+        "kl_inp_stt": int(stt_val),
+        "kl_inp_noidung": str(noi_dung or ""),
+        "kl_inp_what": str(what or ""),
+        "kl_inp_why": str(why or ""),
+        "kl_inp_how": str(how or ""),
+        "kl_inp_nguoi_dv": str(nguoi_dv or ""),
+        "kl_inp_thoihan": str(thoihan or ""),
+        "kl_show_5w1h_box": bool(show_5w1h),
+    }
+
+
+def _apply_pending_soan_form_fields():
+    """Áp dụng giá trị chờ vào st.session_state TRƯỚC khi render widget của form soạn thảo."""
+    st.session_state.setdefault("kl_soan_items", [])
+    st.session_state.setdefault("kl_inp_stt", 1)
+    st.session_state.setdefault("kl_inp_noidung", "")
+    st.session_state.setdefault("kl_inp_what", "")
+    st.session_state.setdefault("kl_inp_why", "")
+    st.session_state.setdefault("kl_inp_how", "")
+    st.session_state.setdefault("kl_inp_nguoi_dv", "")
+    st.session_state.setdefault("kl_inp_thoihan", "")
+    st.session_state.setdefault("kl_show_5w1h_box", False)
+    st.session_state.setdefault("kl_soan_warn", "")
+
+    pending = st.session_state.pop("kl_pending_form_values", None)
+    if isinstance(pending, dict):
+        for k, v in pending.items():
+            st.session_state[k] = v
+
+
 def _push_soan_item_to_preview():
     """Chốt ý hiện tại (STT | Nội dung | What/Why/How | Người/ĐV thực hiện | Thời hạn) sang Xem trước & nhảy STT + 1."""
     nd = str(st.session_state.get("kl_inp_noidung", "") or "").strip()
@@ -423,27 +465,21 @@ def _push_soan_item_to_preview():
     items.sort(key=lambda x: int(x.get("stt", 0)))
     st.session_state["kl_soan_items"] = items
 
-    st.session_state["kl_inp_stt"] = max([int(x.get("stt", 0)) for x in items] + [stt_cur]) + 1
-    st.session_state["kl_inp_noidung"] = ""
-    st.session_state["kl_inp_what"] = ""
-    st.session_state["kl_inp_why"] = ""
-    st.session_state["kl_inp_how"] = ""
-    st.session_state["kl_inp_nguoi_dv"] = ""
-    st.session_state["kl_inp_thoihan"] = ""
-    st.session_state["kl_show_5w1h_box"] = False
+    next_stt = max([int(x.get("stt", 0)) for x in items] + [stt_cur]) + 1
+    _set_soan_form_fields(
+        stt_val=next_stt,
+        noi_dung="",
+        what="",
+        why="",
+        how="",
+        nguoi_dv="",
+        thoihan="",
+        show_5w1h=False,
+    )
 
 
 def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_opts, nv_labels, current_user):
-    st.session_state.setdefault("kl_soan_items", [])
-    st.session_state.setdefault("kl_inp_stt", 1)
-    st.session_state.setdefault("kl_inp_noidung", "")
-    st.session_state.setdefault("kl_inp_what", "")
-    st.session_state.setdefault("kl_inp_why", "")
-    st.session_state.setdefault("kl_inp_how", "")
-    st.session_state.setdefault("kl_inp_nguoi_dv", "")
-    st.session_state.setdefault("kl_inp_thoihan", "")
-    st.session_state.setdefault("kl_show_5w1h_box", False)
-    st.session_state.setdefault("kl_soan_warn", "")
+    _apply_pending_soan_form_fields()
 
     col_left, col_right = st.columns([1.35, 0.65], gap="large")
 
@@ -547,14 +583,17 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
 
             if b_reset_form.button("🧹 Làm mới toàn bộ kết luận", use_container_width=True, key="kl_btn_reset_all"):
                 st.session_state["kl_soan_items"] = []
-                st.session_state["kl_inp_stt"] = 1
-                st.session_state["kl_inp_noidung"] = ""
-                st.session_state["kl_inp_what"] = ""
-                st.session_state["kl_inp_why"] = ""
-                st.session_state["kl_inp_how"] = ""
-                st.session_state["kl_inp_nguoi_dv"] = ""
-                st.session_state["kl_inp_thoihan"] = ""
-                st.session_state["kl_show_5w1h_box"] = False
+                st.session_state["kl_soan_warn"] = ""
+                _set_soan_form_fields(
+                    stt_val=1,
+                    noi_dung="",
+                    what="",
+                    why="",
+                    how="",
+                    nguoi_dv="",
+                    thoihan="",
+                    show_5w1h=False,
+                )
                 st.rerun()
 
     with col_right:
@@ -582,15 +621,15 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
             for idx_b, it_b in enumerate(items_soan):
                 col_target = edit_cols[idx_b % len(edit_cols)]
                 if col_target.button(f"✏️ Sửa STT {it_b['stt']}", key=f"kl_edit_stt_{it_b['stt']}_{idx_b}"):
-                    st.session_state["kl_inp_stt"] = int(it_b["stt"])
-                    st.session_state["kl_inp_noidung"] = it_b.get("noi_dung", "")
-                    st.session_state["kl_inp_what"] = it_b.get("what", "")
-                    st.session_state["kl_inp_why"] = it_b.get("why", "")
-                    st.session_state["kl_inp_how"] = it_b.get("how", "")
-                    st.session_state["kl_inp_nguoi_dv"] = it_b.get("nguoi_dv", "")
-                    st.session_state["kl_inp_thoihan"] = it_b.get("thoi_han", "")
-                    st.session_state["kl_show_5w1h_box"] = bool(
-                        it_b.get("what") or it_b.get("why") or it_b.get("how")
+                    _set_soan_form_fields(
+                        stt_val=int(it_b["stt"]),
+                        noi_dung=it_b.get("noi_dung", ""),
+                        what=it_b.get("what", ""),
+                        why=it_b.get("why", ""),
+                        how=it_b.get("how", ""),
+                        nguoi_dv=it_b.get("nguoi_dv", ""),
+                        thoihan=it_b.get("thoi_han", ""),
+                        show_5w1h=bool(it_b.get("what") or it_b.get("why") or it_b.get("how")),
                     )
                     st.rerun()
 
@@ -634,7 +673,8 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
                 st.rerun()
 
         if st.session_state.get("kl_soan_saved_msg"):
-            st.success(st.session_state["kl_soan_saved_msg"])# ==============================================================================
+            st.success(st.session_state["kl_soan_saved_msg"])
+# ==============================================================================
 # === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (CHỌN KẾT LUẬN & BỔ SUNG 5W+1H) =========
 # ==============================================================================
 def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
