@@ -381,12 +381,22 @@ def _luu_file_vanban_ketluan(vanban_dir, ma_kl, vanban_text):
         f.write(vanban_text)
     return fpath
 # ==============================================================================
-# === KHỐI 2: CHẾ ĐỘ 1 - SOẠN THẢO KẾT LUẬN (4 TRƯỜNG CÙNG 1 DÒNG & NHẢY STT + 1) ===
+# === KHỐI 2: CHẾ ĐỘ 1 - SOẠN THẢO KẾT LUẬN (4 TRƯỜNG & LUỒNG WHAT/WHY/HOW) ===
 # ==============================================================================
+def _mo_khoi_dinh_huong_5w1h():
+    """Khi nhấn Enter tại ô Nội dung (hoặc bấm nút), mở khối định hướng What / Why / How."""
+    st.session_state["kl_show_5w1h_box"] = True
+    if not str(st.session_state.get("kl_inp_noidung", "") or "").strip():
+        st.session_state["kl_soan_warn"] = "Đã mở khối What / Why / How — bạn nhớ nhập 2 - Nội dung công việc nhé."
+    else:
+        st.session_state["kl_soan_warn"] = ""
+
+
 def _push_soan_item_to_preview():
+    """Chốt ý hiện tại (STT | Nội dung | What/Why/How | Người/ĐV thực hiện | Thời hạn) sang Xem trước & nhảy STT + 1."""
     nd = str(st.session_state.get("kl_inp_noidung", "") or "").strip()
     if not nd:
-        st.session_state["kl_soan_warn"] = "Vui lòng nhập Nội dung công việc trước khi chuyển sang bản xem trước."
+        st.session_state["kl_soan_warn"] = "Vui lòng nhập 2 - Nội dung trước khi chốt sang bản xem trước."
         return
 
     st.session_state["kl_soan_warn"] = ""
@@ -394,11 +404,11 @@ def _push_soan_item_to_preview():
     item_obj = {
         "stt": stt_cur,
         "noi_dung": nd,
+        "what": str(st.session_state.get("kl_inp_what", "") or "").strip(),
+        "why": str(st.session_state.get("kl_inp_why", "") or "").strip(),
+        "how": str(st.session_state.get("kl_inp_how", "") or "").strip(),
         "nguoi_dv": str(st.session_state.get("kl_inp_nguoi_dv", "") or "").strip(),
         "thoi_han": str(st.session_state.get("kl_inp_thoihan", "") or "").strip(),
-        "what": "",
-        "why": "",
-        "how": "",
     }
 
     items = list(st.session_state.get("kl_soan_items", []))
@@ -415,65 +425,24 @@ def _push_soan_item_to_preview():
 
     st.session_state["kl_inp_stt"] = max([int(x.get("stt", 0)) for x in items] + [stt_cur]) + 1
     st.session_state["kl_inp_noidung"] = ""
+    st.session_state["kl_inp_what"] = ""
+    st.session_state["kl_inp_why"] = ""
+    st.session_state["kl_inp_how"] = ""
     st.session_state["kl_inp_nguoi_dv"] = ""
     st.session_state["kl_inp_thoihan"] = ""
-
-
-def _render_4_truong_1_dong():
-    """Render đúng 4 trường nằm ngang trên 1 dòng: STT | Nội dung công việc | Người/ĐV thực hiện | Hạn hoàn thành."""
-    st.markdown(
-        """
-        <style>
-        .kl-row-header {
-            font-size: 0.85rem;
-            font-weight: 600;
-            margin-bottom: 4px;
-            color: #1f2937;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    h1, h2, h3, h4 = st.columns([0.65, 2.8, 1.45, 1.15], gap="small")
-    h1.markdown('<div class="kl-row-header">STT</div>', unsafe_allow_html=True)
-    h2.markdown('<div class="kl-row-header">Nội dung công việc</div>', unsafe_allow_html=True)
-    h3.markdown('<div class="kl-row-header">Người/ĐV thực hiện</div>', unsafe_allow_html=True)
-    h4.markdown('<div class="kl-row-header">Hạn hoàn thành</div>', unsafe_allow_html=True)
-
-    c_stt, c_nd, c_ng, c_han = st.columns([0.65, 2.8, 1.45, 1.15], gap="small")
-    with c_stt:
-        st.number_input("STT", min_value=1, step=1, label_visibility="collapsed", key="kl_inp_stt")
-    with c_nd:
-        st.text_input(
-            "Nội dung công việc",
-            placeholder="Nội dung kết luận của chủ trì...",
-            label_visibility="collapsed",
-            key="kl_inp_noidung",
-        )
-    with c_ng:
-        st.text_input(
-            "Người/ĐV thực hiện",
-            placeholder="Phòng / Cán bộ thực hiện...",
-            label_visibility="collapsed",
-            key="kl_inp_nguoi_dv",
-        )
-    with c_han:
-        st.text_input(
-            "Hạn hoàn thành",
-            placeholder="VD: 15/12/2026...",
-            label_visibility="collapsed",
-            key="kl_inp_thoihan",
-            on_change=_push_soan_item_to_preview,
-        )
+    st.session_state["kl_show_5w1h_box"] = False
 
 
 def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_opts, nv_labels, current_user):
     st.session_state.setdefault("kl_soan_items", [])
     st.session_state.setdefault("kl_inp_stt", 1)
     st.session_state.setdefault("kl_inp_noidung", "")
+    st.session_state.setdefault("kl_inp_what", "")
+    st.session_state.setdefault("kl_inp_why", "")
+    st.session_state.setdefault("kl_inp_how", "")
     st.session_state.setdefault("kl_inp_nguoi_dv", "")
     st.session_state.setdefault("kl_inp_thoihan", "")
+    st.session_state.setdefault("kl_show_5w1h_box", False)
     st.session_state.setdefault("kl_soan_warn", "")
 
     col_left, col_right = st.columns([1.35, 0.65], gap="large")
@@ -512,19 +481,67 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
         st.markdown("---")
         st.markdown("#### Nội dung biên bản / kết luận (4 trường trên cùng 1 dòng)")
         st.caption(
-            "⌨️ Nhập theo thứ tự trên 1 dòng: **STT** → `Tab` → **Nội dung công việc** → `Tab` → "
-            "**Người/ĐV thực hiện** → `Tab` → **Hạn hoàn thành** → nhấn **`Enter`** để chuyển sang Xem trước & nhảy **STT + 1**."
+            "⌨️ Luồng nhập: **1 - STT** (mặc định 1) → `Tab` → **2 - Nội dung** (nhấn `Enter` để mở khối định hướng **What / Why / How** của chủ trì) "
+            "→ tiếp sang **3 - Người/ĐV thực hiện** → `Tab` → **4 - Thời hạn** (nhấn `Enter` để chốt ý & tự động nhảy **STT + 1**)."
         )
 
         with st.container(border=True):
-            _render_4_truong_1_dong()
+            col_stt, col_nd, col_ng, col_han = st.columns([0.65, 2.75, 1.45, 1.15], gap="small")
+            with col_stt:
+                st.number_input("1 - STT", min_value=1, step=1, key="kl_inp_stt")
+            with col_nd:
+                st.text_input(
+                    "2 - Nội dung",
+                    placeholder="Nhập nội dung kết luận rồi nhấn Enter để xuống What/Why/How...",
+                    key="kl_inp_noidung",
+                    on_change=_mo_khoi_dinh_huong_5w1h,
+                )
+            with col_ng:
+                st.text_input(
+                    "3 - Người/ĐV thực hiện",
+                    placeholder="Phòng / Cán bộ thực hiện...",
+                    key="kl_inp_nguoi_dv",
+                )
+            with col_han:
+                st.text_input(
+                    "4 - Thời hạn",
+                    placeholder="VD: 15/12/2026...",
+                    key="kl_inp_thoihan",
+                    on_change=_push_soan_item_to_preview,
+                )
+
+            if st.session_state.get("kl_show_5w1h_box") or any(
+                str(st.session_state.get(k, "") or "").strip()
+                for k in ("kl_inp_what", "kl_inp_why", "kl_inp_how")
+            ):
+                with st.container(border=True):
+                    st.markdown("**Khối định hướng sơ bộ của Người chủ trì (What / Why / How):**")
+                    st.text_input(
+                        "What (Đầu ra / Nội dung định hướng)",
+                        placeholder="Ghi sơ bộ đầu ra / nội dung định hướng của chủ trì...",
+                        key="kl_inp_what",
+                    )
+                    st.text_input(
+                        "Why (Căn cứ / Mục tiêu định hướng)",
+                        placeholder="Ghi sơ bộ căn cứ / mục tiêu của chủ trì...",
+                        key="kl_inp_why",
+                    )
+                    st.text_input(
+                        "How (Cách thức / Bước triển khai sơ bộ)",
+                        placeholder="Ghi sơ bộ cách thức triển khai rồi nhập tiếp Người/ĐV thực hiện & Thời hạn...",
+                        key="kl_inp_how",
+                    )
+            else:
+                if st.button("📝 Mở khối định hướng What / Why / How cho ý này", key="kl_btn_open_5w1h"):
+                    st.session_state["kl_show_5w1h_box"] = True
+                    st.rerun()
 
             if st.session_state.get("kl_soan_warn"):
                 st.warning(st.session_state["kl_soan_warn"])
 
             st.markdown("")
-            b_push, b_reset_form = st.columns([1.4, 1])
-            if b_push.button("➡️ Đưa dòng này sang Xem trước (STT + 1)", type="primary", use_container_width=True, key="kl_btn_push"):
+            b_push, b_reset_form = st.columns([1.45, 1])
+            if b_push.button("✅ Chốt ý sang Xem trước (Nhảy STT + 1)", type="primary", use_container_width=True, key="kl_btn_push"):
                 _push_soan_item_to_preview()
                 st.rerun()
 
@@ -532,8 +549,12 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
                 st.session_state["kl_soan_items"] = []
                 st.session_state["kl_inp_stt"] = 1
                 st.session_state["kl_inp_noidung"] = ""
+                st.session_state["kl_inp_what"] = ""
+                st.session_state["kl_inp_why"] = ""
+                st.session_state["kl_inp_how"] = ""
                 st.session_state["kl_inp_nguoi_dv"] = ""
                 st.session_state["kl_inp_thoihan"] = ""
+                st.session_state["kl_show_5w1h_box"] = False
                 st.rerun()
 
     with col_right:
@@ -556,15 +577,21 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
         )
 
         if items_soan:
-            st.caption("Chọn STT bên dưới nếu cần nạp ngược lại 4 trường trên 1 dòng để sửa:")
+            st.caption("Chọn STT bên dưới nếu cần nạp ngược lại 4 trường & What/Why/How để sửa:")
             edit_cols = st.columns(min(len(items_soan), 5))
             for idx_b, it_b in enumerate(items_soan):
                 col_target = edit_cols[idx_b % len(edit_cols)]
                 if col_target.button(f"✏️ Sửa STT {it_b['stt']}", key=f"kl_edit_stt_{it_b['stt']}_{idx_b}"):
                     st.session_state["kl_inp_stt"] = int(it_b["stt"])
                     st.session_state["kl_inp_noidung"] = it_b.get("noi_dung", "")
+                    st.session_state["kl_inp_what"] = it_b.get("what", "")
+                    st.session_state["kl_inp_why"] = it_b.get("why", "")
+                    st.session_state["kl_inp_how"] = it_b.get("how", "")
                     st.session_state["kl_inp_nguoi_dv"] = it_b.get("nguoi_dv", "")
                     st.session_state["kl_inp_thoihan"] = it_b.get("thoi_han", "")
+                    st.session_state["kl_show_5w1h_box"] = bool(
+                        it_b.get("what") or it_b.get("why") or it_b.get("how")
+                    )
                     st.rerun()
 
         if st.button("💾 Lưu văn bản Kết luận", type="primary", use_container_width=True, key="kl_btn_save_doc"):
@@ -607,8 +634,7 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
                 st.rerun()
 
         if st.session_state.get("kl_soan_saved_msg"):
-            st.success(st.session_state["kl_soan_saved_msg"])
-# ==============================================================================
+            st.success(st.session_state["kl_soan_saved_msg"])# ==============================================================================
 # === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (CHỌN KẾT LUẬN & BỔ SUNG 5W+1H) =========
 # ==============================================================================
 def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
