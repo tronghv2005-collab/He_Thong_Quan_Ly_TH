@@ -1,3 +1,5 @@
+
+
 # ==============================================================================
 # === KHỐI 1: CẤU HÌNH, ĐỌC/GHI EXCEL AN TOÀN, CHUẨN HÓA CHUỖI & PHÂN QUYỀN ===
 # ==============================================================================
@@ -13,13 +15,18 @@ import streamlit as st
 
 MAX_KETLUAN_ITEMS = 10
 
+_WHAT_DEFAULT_LINES = ["- ", "- ", "- ", "- "]
+_WHY_DEFAULT_LINES = ["- ", "- ", "- "]
+_WHERE_DEFAULT_LINES = ["- ", "- ", "- "]
+_HOW_DEFAULT_LINES = ["- ", "- ", "- ", "- ", "- ", "- "]
+
 _DV_TEXT_COLS = [
     "MaDauViecHeThong", "MaKetLuan", "MaDanhMucChuan", "NguonTao", "KieuGiao",
     "TieuDeViec", "What_Chuan", "What_CuTheHoa", "Why_Chuan", "Why_CuTheHoa",
-    "How_Chuan", "How_CuTheHoa", "PhongNhan", "MaNV_ChuTri", "DS_PhoiHop",
-    "DS_TheoDoi", "KieuPheDuyet", "ChuoiPheDuyetDichDanh", "NguoiDuyetHienTai",
-    "HanHoanThanh", "TrangThaiViec", "NguoiDuyetGiaoViec",
-    "ThoiGianDuyetGiaoViec", "NgayTao",
+    "Where_Chuan", "Where_CuTheHoa", "How_Chuan", "How_CuTheHoa",
+    "PhongNhan", "MaNV_ChuTri", "DS_PhoiHop", "DS_TheoDoi", "KieuPheDuyet",
+    "ChuoiPheDuyetDichDanh", "NguoiDuyetHienTai", "HanHoanThanh",
+    "TrangThaiViec", "NguoiDuyetGiaoViec", "ThoiGianDuyetGiaoViec", "NgayTao",
 ]
 
 _KL_TEXT_COLS = [
@@ -27,6 +34,26 @@ _KL_TEXT_COLS = [
     "ThuKy", "NoiDungKetLuan", "ChiTietDauViecJSON", "FileVanBan",
     "TrangThaiDuyet", "NgayTao",
 ]
+
+
+def _chuan_hoa_gach_dau_dong(raw_text, min_lines, prefix_title=""):
+    """Chuẩn hóa nội dung thành các dòng gạch đầu dòng ('- ...'), đảm bảo tối thiểu min_lines dòng."""
+    lines_out = []
+    if raw_text and str(raw_text).strip():
+        for raw_line in str(raw_text).splitlines():
+            s = raw_line.strip()
+            if not s:
+                continue
+            s = re.sub(r"^(?:[-*•+]\s*|\d{1,2}[\.\)\-:]\s*)+", "", s).strip()
+            lines_out.append(f"- {s}" if s else "- ")
+
+    if not lines_out and prefix_title:
+        lines_out.append(f"- {prefix_title.strip()}")
+
+    while len(lines_out) < int(min_lines):
+        lines_out.append("- ")
+
+    return "\n".join(lines_out)
 
 
 def _chuan_hoa_df_chuoi(df, text_cols):
@@ -205,6 +232,7 @@ def _parse_ketluan_items(row_kl):
                         "noi_dung": str(it.get("noi_dung", "") or "").strip(),
                         "what": str(it.get("what", "") or "").strip(),
                         "why": str(it.get("why", "") or "").strip(),
+                        "where": str(it.get("where", "") or "").strip(),
                         "how": str(it.get("how", "") or "").strip(),
                         "nguoi_dv": str(it.get("nguoi_dv", "") or "").strip(),
                         "thoi_han": str(it.get("thoi_han", "") or "").strip(),
@@ -226,6 +254,7 @@ def _parse_ketluan_items(row_kl):
                 "noi_dung": cleaned,
                 "what": "",
                 "why": "",
+                "where": "",
                 "how": "",
                 "nguoi_dv": "",
                 "thoi_han": "",
@@ -316,7 +345,7 @@ def _load_luu_giaoviec(path_luu):
 
 def _write_excel_sheets(target_path, pending_sync_dir, df_kl, df_dv):
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
-    tmp_path = f"{target_path}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_path = f"{target_path}.{uuid.uuid4().hex[:8]}.xlsx"
     try:
         df_kl_out = _chuan_hoa_df_chuoi(df_kl, _KL_TEXT_COLS)
         df_dv_out = _chuan_hoa_df_chuoi(df_dv, _DV_TEXT_COLS)
@@ -374,41 +403,78 @@ def _build_vanban_text(so_hieu, ngay_hop, tieu_de, nguoi_giao, thu_ky, items_lis
     ])
 
 
+def _build_vanban_text_from_row(row_kl, nv_labels=None):
+    nv_labels = nv_labels or {}
+    ma_kl = str(row_kl.get("MaKetLuan", "") or "")
+    so_hieu = str(row_kl.get("SoHieu", "") or ma_kl)
+    raw_ngay = str(row_kl.get("NgayHop", "") or date.today().strftime("%Y-%m-%d"))[:10]
+    try:
+        ngay_obj = datetime.strptime(raw_ngay, "%Y-%m-%d").date()
+    except ValueError:
+        ngay_obj = date.today()
+
+    nguoi_giao_raw = str(row_kl.get("NguoiGiaoViec", "") or "")
+    nguoi_giao = nv_labels.get(nguoi_giao_raw, nguoi_giao_raw)
+    thu_ky = str(row_kl.get("ThuKy", "") or "")
+    tieu_de = str(row_kl.get("TieuDe", "") or "")
+    items_list = _parse_ketluan_items(row_kl)
+
+    if items_list:
+        return _build_vanban_text(so_hieu, ngay_obj, tieu_de, nguoi_giao, thu_ky, items_list)
+
+    noi_dung_raw = str(row_kl.get("NoiDungKetLuan", "") or "").strip() or "(Chưa có nội dung kết luận)"
+    return "\n".join([
+        "CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM",
+        "Độc lập - Tự do - Hạnh phúc",
+        "--------------------------------------------------",
+        f"Số/Ký hiệu: {so_hieu or '(Chưa cấp số)'} | Ngày: {ngay_obj.strftime('%d/%m/%Y')}",
+        f"KẾT LUẬN / CHỈ ĐẠO: {tieu_de.upper()}",
+        f"• Người chủ trì / Chỉ đạo: {nguoi_giao or '—'}",
+        f"• Thư ký soạn thảo: {thu_ky or '—'}",
+        "",
+        "NỘI DUNG KẾT LUẬN:",
+        noi_dung_raw,
+    ])
+
+
 def _luu_file_vanban_ketluan(vanban_dir, ma_kl, vanban_text):
     safe_ma = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(ma_kl))
     fpath = os.path.join(vanban_dir, f"{safe_ma}.txt")
     with open(fpath, "w", encoding="utf-8") as f:
         f.write(vanban_text)
     return fpath
+
+
 # ==============================================================================
-# === KHỐI 2: CHẾ ĐỘ 1 - SOẠN THẢO KẾT LUẬN (4 TRƯỜNG & LUỒNG WHAT/WHY/HOW) ===
+# === KHỐI 2: CHẾ ĐỘ 1 - SOẠN THẢO KẾT LUẬN (4 TRƯỜNG & WHAT/WHY/WHERE/HOW) ===
 # ==============================================================================
 def _mo_khoi_dinh_huong_5w1h():
-    """Khi nhấn Enter tại ô Nội dung (hoặc bấm nút), mở khối định hướng What / Why / How."""
+    """Khi nhấn Enter tại ô Nội dung (hoặc bấm nút), mở khối định hướng What/Why/Where/How."""
     st.session_state["kl_show_5w1h_box"] = True
     if not str(st.session_state.get("kl_inp_noidung", "") or "").strip():
-        st.session_state["kl_soan_warn"] = "Đã mở khối What / Why / How — bạn nhớ nhập 2 - Nội dung công việc nhé."
+        st.session_state["kl_soan_warn"] = "Đã mở khối What / Why / Where / How — bạn nhớ nhập 2 - Nội dung công việc nhé."
     else:
         st.session_state["kl_soan_warn"] = ""
 
 
-def _set_soan_form_fields(
+def _set_soan_form_values(
     stt_val=1,
     noi_dung="",
     what="",
     why="",
+    where="",
     how="",
     nguoi_dv="",
     thoihan="",
     show_5w1h=False,
 ):
-    """Lưu giá trị chờ áp dụng vào form soạn thảo để nạp TRƯỚC khi các widget được khởi tạo."""
     st.session_state["kl_pending_form_values"] = {
         "kl_inp_stt": int(stt_val),
         "kl_inp_noidung": str(noi_dung or ""),
-        "kl_inp_what": str(what or ""),
-        "kl_inp_why": str(why or ""),
-        "kl_inp_how": str(how or ""),
+        "kl_inp_what": _chuan_hoa_gach_dau_dong(what, 4) if (what or show_5w1h) else "",
+        "kl_inp_why": _chuan_hoa_gach_dau_dong(why, 3) if (why or show_5w1h) else "",
+        "kl_inp_where": _chuan_hoa_gach_dau_dong(where, 3) if (where or show_5w1h) else "",
+        "kl_inp_how": _chuan_hoa_gach_dau_dong(how, 6) if (how or show_5w1h) else "",
         "kl_inp_nguoi_dv": str(nguoi_dv or ""),
         "kl_inp_thoihan": str(thoihan or ""),
         "kl_show_5w1h_box": bool(show_5w1h),
@@ -416,13 +482,13 @@ def _set_soan_form_fields(
 
 
 def _apply_pending_soan_form_fields():
-    """Áp dụng giá trị chờ vào st.session_state TRƯỚC khi render widget của form soạn thảo."""
     st.session_state.setdefault("kl_soan_items", [])
     st.session_state.setdefault("kl_inp_stt", 1)
     st.session_state.setdefault("kl_inp_noidung", "")
-    st.session_state.setdefault("kl_inp_what", "")
-    st.session_state.setdefault("kl_inp_why", "")
-    st.session_state.setdefault("kl_inp_how", "")
+    st.session_state.setdefault("kl_inp_what", "\n".join(_WHAT_DEFAULT_LINES))
+    st.session_state.setdefault("kl_inp_why", "\n".join(_WHY_DEFAULT_LINES))
+    st.session_state.setdefault("kl_inp_where", "\n".join(_WHERE_DEFAULT_LINES))
+    st.session_state.setdefault("kl_inp_how", "\n".join(_HOW_DEFAULT_LINES))
     st.session_state.setdefault("kl_inp_nguoi_dv", "")
     st.session_state.setdefault("kl_inp_thoihan", "")
     st.session_state.setdefault("kl_show_5w1h_box", False)
@@ -435,7 +501,7 @@ def _apply_pending_soan_form_fields():
 
 
 def _push_soan_item_to_preview():
-    """Chốt ý hiện tại (STT | Nội dung | What/Why/How | Người/ĐV thực hiện | Thời hạn) sang Xem trước & nhảy STT + 1."""
+    """Chốt ý hiện tại vào kl_soan_items để cập nhật ngay khối Xem trước & nhảy STT + 1."""
     nd = str(st.session_state.get("kl_inp_noidung", "") or "").strip()
     if not nd:
         st.session_state["kl_soan_warn"] = "Vui lòng nhập 2 - Nội dung trước khi chốt sang bản xem trước."
@@ -443,17 +509,23 @@ def _push_soan_item_to_preview():
 
     st.session_state["kl_soan_warn"] = ""
     stt_cur = int(st.session_state.get("kl_inp_stt", 1) or 1)
+    has_5w1h = bool(st.session_state.get("kl_show_5w1h_box")) or any(
+        str(st.session_state.get(k, "") or "").replace("-", "").strip()
+        for k in ("kl_inp_what", "kl_inp_why", "kl_inp_where", "kl_inp_how")
+    )
+
     item_obj = {
         "stt": stt_cur,
         "noi_dung": nd,
-        "what": str(st.session_state.get("kl_inp_what", "") or "").strip(),
-        "why": str(st.session_state.get("kl_inp_why", "") or "").strip(),
-        "how": str(st.session_state.get("kl_inp_how", "") or "").strip(),
+        "what": _chuan_hoa_gach_dau_dong(st.session_state.get("kl_inp_what", ""), 4) if has_5w1h else "",
+        "why": _chuan_hoa_gach_dau_dong(st.session_state.get("kl_inp_why", ""), 3) if has_5w1h else "",
+        "where": _chuan_hoa_gach_dau_dong(st.session_state.get("kl_inp_where", ""), 3) if has_5w1h else "",
+        "how": _chuan_hoa_gach_dau_dong(st.session_state.get("kl_inp_how", ""), 6) if has_5w1h else "",
         "nguoi_dv": str(st.session_state.get("kl_inp_nguoi_dv", "") or "").strip(),
         "thoi_han": str(st.session_state.get("kl_inp_thoihan", "") or "").strip(),
     }
 
-    items = list(st.session_state.get("kl_soan_items", []))
+    items = [dict(x) for x in st.session_state.get("kl_soan_items", [])]
     replaced = False
     for idx, existing in enumerate(items):
         if int(existing.get("stt", 0)) == stt_cur:
@@ -466,11 +538,12 @@ def _push_soan_item_to_preview():
     st.session_state["kl_soan_items"] = items
 
     next_stt = max([int(x.get("stt", 0)) for x in items] + [stt_cur]) + 1
-    _set_soan_form_fields(
+    _set_soan_form_values(
         stt_val=next_stt,
         noi_dung="",
         what="",
         why="",
+        where="",
         how="",
         nguoi_dv="",
         thoihan="",
@@ -478,8 +551,11 @@ def _push_soan_item_to_preview():
     )
 
 
-def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_opts, nv_labels, current_user):
+def _render_che_do_soan_ket_luan(
+    df_kl, p_luu, pending_sync_dir, vanban_dir, nv_opts, nv_labels, current_user, phong_opts=None
+):
     _apply_pending_soan_form_fields()
+    phong_choices = list(phong_opts or [])
 
     col_left, col_right = st.columns([1.35, 0.65], gap="large")
 
@@ -517,25 +593,52 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
         st.markdown("---")
         st.markdown("#### Nội dung biên bản / kết luận (4 trường trên cùng 1 dòng)")
         st.caption(
-            "⌨️ Luồng nhập: **1 - STT** (mặc định 1) → `Tab` → **2 - Nội dung** (nhấn `Enter` để mở khối định hướng **What / Why / How** của chủ trì) "
-            "→ tiếp sang **3 - Người/ĐV thực hiện** → `Tab` → **4 - Thời hạn** (nhấn `Enter` để chốt ý & tự động nhảy **STT + 1**)."
+            "⌨️ Luồng nhập: **1 - STT** → **2 - Nội dung** (nhấn `Enter` mở **What / Why / Where / How** dạng gạch đầu dòng) "
+            "→ **3 - Người/ĐV thực hiện** (lấy từ bảng tham số hoặc nhập tay) → **4 - Thời hạn** (nhấn `Enter` chốt ý & nhảy **STT + 1**)."
         )
 
         with st.container(border=True):
+            q_c1, q_c2 = st.columns(2)
+            with q_c1:
+                picked_nv = st.selectbox(
+                    "📋 Chọn Cán bộ thực hiện (từ Thamso_canbo):",
+                    options=[""] + list(nv_opts),
+                    format_func=lambda x: "-- Chọn cán bộ từ tham số --" if x == "" else nv_labels.get(x, x),
+                    key="kl_quick_pick_nv",
+                )
+            with q_c2:
+                picked_phong = st.selectbox(
+                    "🏢 Chọn Phòng / Đơn vị thực hiện (từ Thamso_canbo):",
+                    options=[""] + phong_choices,
+                    format_func=lambda x: "-- Chọn phòng / đơn vị từ tham số --" if x == "" else x,
+                    key="kl_quick_pick_phong",
+                )
+
+            pick_sig = f"{picked_nv}||{picked_phong}"
+            if pick_sig != "||" and st.session_state.get("kl_last_pick_sig") != pick_sig:
+                st.session_state["kl_last_pick_sig"] = pick_sig
+                parts_p = []
+                if picked_nv:
+                    parts_p.append(nv_labels.get(picked_nv, picked_nv))
+                if picked_phong and picked_phong not in " ".join(parts_p):
+                    parts_p.append(picked_phong)
+                if parts_p:
+                    st.session_state["kl_inp_nguoi_dv"] = " - ".join(parts_p)
+
             col_stt, col_nd, col_ng, col_han = st.columns([0.65, 2.75, 1.45, 1.15], gap="small")
             with col_stt:
                 st.number_input("1 - STT", min_value=1, step=1, key="kl_inp_stt")
             with col_nd:
                 st.text_input(
                     "2 - Nội dung",
-                    placeholder="Nhập nội dung kết luận rồi nhấn Enter để xuống What/Why/How...",
+                    placeholder="Nhập nội dung kết luận rồi nhấn Enter để xuống What/Why/Where/How...",
                     key="kl_inp_noidung",
                     on_change=_mo_khoi_dinh_huong_5w1h,
                 )
             with col_ng:
                 st.text_input(
                     "3 - Người/ĐV thực hiện",
-                    placeholder="Phòng / Cán bộ thực hiện...",
+                    placeholder="Chọn từ tham số hoặc nhập tay...",
                     key="kl_inp_nguoi_dv",
                 )
             with col_han:
@@ -547,29 +650,28 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
                 )
 
             if st.session_state.get("kl_show_5w1h_box") or any(
-                str(st.session_state.get(k, "") or "").strip()
-                for k in ("kl_inp_what", "kl_inp_why", "kl_inp_how")
+                str(st.session_state.get(k, "") or "").replace("-", "").strip()
+                for k in ("kl_inp_what", "kl_inp_why", "kl_inp_where", "kl_inp_how")
             ):
                 with st.container(border=True):
-                    st.markdown("**Khối định hướng sơ bộ của Người chủ trì (What / Why / How):**")
-                    st.text_input(
-                        "What (Đầu ra / Nội dung định hướng)",
-                        placeholder="Ghi sơ bộ đầu ra / nội dung định hướng của chủ trì...",
-                        key="kl_inp_what",
-                    )
-                    st.text_input(
-                        "Why (Căn cứ / Mục tiêu định hướng)",
-                        placeholder="Ghi sơ bộ căn cứ / mục tiêu của chủ trì...",
-                        key="kl_inp_why",
-                    )
-                    st.text_input(
-                        "How (Cách thức / Bước triển khai sơ bộ)",
-                        placeholder="Ghi sơ bộ cách thức triển khai rồi nhập tiếp Người/ĐV thực hiện & Thời hạn...",
-                        key="kl_inp_how",
-                    )
+                    st.markdown("**Khối định hướng sơ bộ của Người chủ trì (giống giao việc phát sinh — dùng gạch đầu dòng `- `):**")
+                    st.text_area("What (4 ý — Đầu ra / Nội dung định hướng)", height=110, key="kl_inp_what")
+                    st.text_area("Why (3 ý — Căn cứ / Mục tiêu định hướng)", height=90, key="kl_inp_why")
+                    st.text_area("Where (3 ý — Phạm vi / Địa điểm / Đơn vị / Hệ thống)", height=90, key="kl_inp_where")
+                    st.text_area("How (6 ý — Cách thức / Bước triển khai sơ bộ)", height=150, key="kl_inp_how")
             else:
-                if st.button("📝 Mở khối định hướng What / Why / How cho ý này", key="kl_btn_open_5w1h"):
-                    st.session_state["kl_show_5w1h_box"] = True
+                if st.button("📝 Mở khối định hướng What / Why / Where / How cho ý này", key="kl_btn_open_5w1h"):
+                    _set_soan_form_values(
+                        stt_val=st.session_state.get("kl_inp_stt", 1),
+                        noi_dung=st.session_state.get("kl_inp_noidung", ""),
+                        what=st.session_state.get("kl_inp_what", "") or "\n".join(_WHAT_DEFAULT_LINES),
+                        why=st.session_state.get("kl_inp_why", "") or "\n".join(_WHY_DEFAULT_LINES),
+                        where=st.session_state.get("kl_inp_where", "") or "\n".join(_WHERE_DEFAULT_LINES),
+                        how=st.session_state.get("kl_inp_how", "") or "\n".join(_HOW_DEFAULT_LINES),
+                        nguoi_dv=st.session_state.get("kl_inp_nguoi_dv", ""),
+                        thoihan=st.session_state.get("kl_inp_thoihan", ""),
+                        show_5w1h=True,
+                    )
                     st.rerun()
 
             if st.session_state.get("kl_soan_warn"):
@@ -584,11 +686,13 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
             if b_reset_form.button("🧹 Làm mới toàn bộ kết luận", use_container_width=True, key="kl_btn_reset_all"):
                 st.session_state["kl_soan_items"] = []
                 st.session_state["kl_soan_warn"] = ""
-                _set_soan_form_fields(
+                st.session_state["kl_last_pick_sig"] = ""
+                _set_soan_form_values(
                     stt_val=1,
                     noi_dung="",
                     what="",
                     why="",
+                    where="",
                     how="",
                     nguoi_dv="",
                     thoihan="",
@@ -616,20 +720,22 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
         )
 
         if items_soan:
-            st.caption("Chọn STT bên dưới nếu cần nạp ngược lại 4 trường & What/Why/How để sửa:")
+            st.caption("Chọn STT bên dưới nếu cần nạp ngược lại để sửa:")
             edit_cols = st.columns(min(len(items_soan), 5))
             for idx_b, it_b in enumerate(items_soan):
                 col_target = edit_cols[idx_b % len(edit_cols)]
                 if col_target.button(f"✏️ Sửa STT {it_b['stt']}", key=f"kl_edit_stt_{it_b['stt']}_{idx_b}"):
-                    _set_soan_form_fields(
+                    has_w = bool(it_b.get("what") or it_b.get("why") or it_b.get("where") or it_b.get("how"))
+                    _set_soan_form_values(
                         stt_val=int(it_b["stt"]),
                         noi_dung=it_b.get("noi_dung", ""),
                         what=it_b.get("what", ""),
                         why=it_b.get("why", ""),
+                        where=it_b.get("where", ""),
                         how=it_b.get("how", ""),
                         nguoi_dv=it_b.get("nguoi_dv", ""),
                         thoihan=it_b.get("thoi_han", ""),
-                        show_5w1h=bool(it_b.get("what") or it_b.get("why") or it_b.get("how")),
+                        show_5w1h=has_w,
                     )
                     st.rerun()
 
@@ -668,42 +774,20 @@ def _render_che_do_soan_ket_luan(df_kl, p_luu, pending_sync_dir, vanban_dir, nv_
                 st.session_state["kl_soan_saved_msg"] = (
                     f"⚠️ Excel đang mở, đã lưu tạm kết luận tại `{saved_p}`."
                     if not ok
-                    else f"✅ Đã lưu Kết luận **{ma_kl}** ({len(items_soan)} đầu việc) & xuất văn bản `{os.path.basename(fpath_vb)}`."
+                    else f"✅ Đã lưu Kết luận **{ma_kl}** ({len(items_soan)} đầu việc) & cập nhật Kho văn bản."
                 )
                 st.rerun()
 
         if st.session_state.get("kl_soan_saved_msg"):
             st.success(st.session_state["kl_soan_saved_msg"])
+
 # ==============================================================================
 # === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (3 LOẠI NGUỒN & KHỐI WHAT/WHY/WHERE/HOW) ===
 # ==============================================================================
-_WHAT_DEFAULT_LINES = [
-    "- ",
-    "- ",
-    "- ",
-    "- ",
-]
-
-_WHY_DEFAULT_LINES = [
-    "- ",
-    "- ",
-    "- ",
-]
-
-_WHERE_DEFAULT_LINES = [
-    "- ",
-    "- ",
-    "- ",
-]
-
-_HOW_DEFAULT_LINES = [
-    "- ",
-    "- ",
-    "- ",
-    "- ",
-    "- ",
-    "- ",
-]
+_WHAT_DEFAULT_LINES = ["- ", "- ", "- ", "- "]
+_WHY_DEFAULT_LINES = ["- ", "- ", "- "]
+_WHERE_DEFAULT_LINES = ["- ", "- ", "- "]
+_HOW_DEFAULT_LINES = ["- ", "- ", "- ", "- ", "- ", "- "]
 
 
 def _chuan_hoa_gach_dau_dong(raw_text, min_lines, prefix_title=""):
@@ -715,10 +799,7 @@ def _chuan_hoa_gach_dau_dong(raw_text, min_lines, prefix_title=""):
             if not s:
                 continue
             s = re.sub(r"^(?:[-*•+]\s*|\d{1,2}[\.\)\-:]\s*)+", "", s).strip()
-            if s:
-                lines_out.append(f"- {s}")
-            else:
-                lines_out.append("- ")
+            lines_out.append(f"- {s}" if s else "- ")
 
     if not lines_out and prefix_title:
         lines_out.append(f"- {prefix_title.strip()}")
@@ -743,7 +824,6 @@ def _set_gv_form_values(
     ma_dm_chuan="",
     nguon_tao="",
 ):
-    """Đặt giá trị chờ nạp vào Khối 1 TRƯỚC khi các widget được khởi tạo."""
     st.session_state["gv_pending_form_values"] = {
         "gv_selected_stt": int(selected_stt),
         "gv_td_chot": str(tieu_de or "")[:160],
@@ -763,7 +843,6 @@ def _set_gv_form_values(
 
 
 def _apply_pending_gv_form_values(nv_opts, phong_opts):
-    """Áp dụng các giá trị chờ vào st.session_state TRƯỚC khi tạo widget ở Khối 1."""
     st.session_state.setdefault("gv_selected_stt", 1)
     st.session_state.setdefault("gv_td_chot", "")
     st.session_state.setdefault("gv_what_edit", "\n".join(_WHAT_DEFAULT_LINES))
@@ -791,7 +870,6 @@ def _apply_pending_gv_form_values(nv_opts, phong_opts):
 
 
 def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
-    """Loại 1 - Từ kết luận: đẩy dữ liệu đầu việc sang Khối 1 với What (4 ý), Why (3 ý), Where (3 ý), How (6 ý)."""
     stt = int(item_obj.get("stt", 1) or 1)
     nd = str(item_obj.get("noi_dung", "") or "").strip()
     what_co_san = str(item_obj.get("what", "") or "").strip()
@@ -858,7 +936,6 @@ def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
 
 
 def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts):
-    """Loại 2 - Từ công việc thường xuyên theo chức năng nhiệm vụ từ bảng tham số."""
     ma_dm = str(row_dm.get("MaDanhMucChuan", "") or row_dm.get("MaDauViec", "") or row_dm.get("Ma", "") or "DM_CHUAN").strip()
     ten_viec = str(
         row_dm.get("TieuDeViec")
@@ -932,7 +1009,6 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts):
 
 
 def _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts):
-    """Loại 3 - Nhập mới công việc phát sinh với khung What (4 ý), Why (3 ý), Where (3 ý), How (6 ý)."""
     _set_gv_form_values(
         selected_stt=1,
         tieu_de="",
@@ -954,13 +1030,6 @@ def _render_che_do_giao_viec(
     df_cb_gv, goi_y_ptp, goi_y_tp, goi_y_pgd, goi_y_gd,
     df_dm=None, df_pc=None,
 ):
-    """
-    Chế độ 2: Giao việc gồm 3 loại nguồn:
-      1 - Từ kết luận
-      2 - Từ các công việc thường xuyên theo chức năng nhiệm vụ (bảng tham số)
-      3 - Từ nhập mới với các công việc phát sinh
-    Khối 1 hỗ trợ nhập/bổ sung What (4 ý), Why (3 ý), Where (3 ý), How (6 ý) dạng gạch đầu dòng.
-    """
     loai_giao_viec = st.radio(
         "Chọn loại giao việc:",
         [
@@ -981,8 +1050,8 @@ def _render_che_do_giao_viec(
     if loai_giao_viec.startswith("1"):
         if df_kl is None or df_kl.empty:
             st.warning(
-                "Chưa có Kết luận nào được lưu. Bạn có thể chuyển sang tab **Soạn thảo Kết luận & Giao việc** "
-                "để tạo kết luận, hoặc chọn **2 - Từ công việc thường xuyên** / **3 - Từ nhập mới (Công việc phát sinh)**."
+                "Chưa có Kết luận nào được lưu. Bạn có thể chuyển sang chế độ **1 - Soạn thảo kết luận**, "
+                "hoặc chọn **2 - Từ công việc thường xuyên** / **3 - Từ nhập mới (Công việc phát sinh)**."
             )
             return
 
@@ -1040,7 +1109,7 @@ def _render_che_do_giao_viec(
         if df_dm is None or df_dm.empty:
             st.warning(
                 "Chưa tìm thấy bảng tham số danh mục đầu việc (`Thamso_daumuc_giaoviec.xlsx` / `Thamso_giaoviec.xlsx`). "
-                "Bạn vẫn có thể chọn **3 - Từ nhập mới (Công việc phát sinh)** để nhập trực tiếp."
+                "Bạn có thể chọn **3 - Từ nhập mới (Công việc phát sinh)** để nhập trực tiếp."
             )
             return
 
@@ -1106,20 +1175,7 @@ def _render_che_do_giao_viec(
     with col_k2:
         if loai_giao_viec.startswith("1"):
             st.markdown("#### Khối 2: Văn bản kết luận (Từ 1 đến hết — Bấm chọn đầu việc để giao)")
-            raw_ngay_hop = str(row_kl_selected.get("NgayHop") or date.today().strftime("%Y-%m-%d"))[:10]
-            try:
-                ngay_hop_parsed = datetime.strptime(raw_ngay_hop, "%Y-%m-%d").date()
-            except ValueError:
-                ngay_hop_parsed = date.today()
-
-            vb_full_text = _build_vanban_text(
-                so_hieu=row_kl_selected.get("SoHieu") or ma_kl_cur,
-                ngay_hop=ngay_hop_parsed,
-                tieu_de=row_kl_selected.get("TieuDe", ""),
-                nguoi_giao=nv_labels.get(chu_tri_hop_kl, chu_tri_hop_kl),
-                thu_ky=row_kl_selected.get("ThuKy", ""),
-                items_list=items_kl,
-            )
+            vb_full_text = _build_vanban_text_from_row(row_kl_selected, nv_labels=nv_labels)
             st.text_area(
                 "Nội dung văn bản kết luận",
                 value=vb_full_text,
@@ -1163,12 +1219,7 @@ def _render_che_do_giao_viec(
 
         else:
             st.markdown("#### Khối 2: Tóm tắt cấu trúc giao việc phát sinh")
-            st.info(
-                "• **What**: 4 gạch đầu dòng\n"
-                "• **Why**: 3 gạch đầu dòng\n"
-                "• **Where**: 3 gạch đầu dòng\n"
-                "• **How**: 6 gạch đầu dòng"
-            )
+            st.info("• **What**: 4 gạch đầu dòng\n• **Why**: 3 gạch đầu dòng\n• **Where**: 3 gạch đầu dòng\n• **How**: 6 gạch đầu dòng")
             st.text_area(
                 "Xem nhanh nội dung đang soạn",
                 value=(
@@ -1308,9 +1359,6 @@ def _render_che_do_giao_viec(
                 where_clean = _chuan_hoa_gach_dau_dong(where_chuan, 3)
                 how_clean = _chuan_hoa_gach_dau_dong(how_chuan, 6)
 
-                # Đưa Where vào How_Chuan / How_CuTheHoa để tương thích sẵn với schema bảng hiện có nếu chưa thêm cột Where riêng
-                how_luu_full = f"{how_clean}\n\n[Where]\n{where_clean}".strip()
-
                 new_dv_row = {
                     "MaDauViecHeThong": f"DV-{datetime.now().strftime('%y%m%d')}-{uuid.uuid4().hex[:4].upper()}",
                     "MaKetLuan": ma_kl_cur,
@@ -1322,8 +1370,10 @@ def _render_che_do_giao_viec(
                     "What_CuTheHoa": what_clean if is_ca_nhan else "",
                     "Why_Chuan": why_clean,
                     "Why_CuTheHoa": why_clean if is_ca_nhan else "",
-                    "How_Chuan": how_luu_full,
-                    "How_CuTheHoa": how_luu_full if is_ca_nhan else "",
+                    "Where_Chuan": where_clean,
+                    "Where_CuTheHoa": where_clean if is_ca_nhan else "",
+                    "How_Chuan": how_clean,
+                    "How_CuTheHoa": how_clean if is_ca_nhan else "",
                     "PhongNhan": phong_nhan,
                     "MaNV_ChuTri": chu_tri_viec,
                     "DS_PhoiHop": ";".join(phoi_hop_chon),
@@ -1364,11 +1414,12 @@ def _render_che_do_giao_viec(
         if st.session_state.get("gv_mode2_saved_msg"):
             st.success(st.session_state["gv_mode2_saved_msg"])
 
+
 # ==============================================================================
 # === KHỐI 4: DANH SÁCH PHÂN QUYỀN, PHÊ DUYỆT, KHO VĂN BẢN & ENTRYPOINT =====
 # ==============================================================================
 def _render_danh_sach_va_duyet_viec(df_kl, df_dv, p_luu, pending_sync_dir, nv_labels, current_manv, current_user, current_role):
-    st.markdown("#### Danh sách Đầu việc được phân quyền & Nội dung 5W+1H")
+    st.markdown("#### Danh sách Đầu việc được phân quyền & Nội dung 4W+1H")
     if df_dv.empty:
         st.info("Chưa có đầu việc nào.")
         return
@@ -1425,6 +1476,8 @@ def _render_danh_sach_va_duyet_viec(df_kl, df_dv, p_luu, pending_sync_dir, nv_la
         st.write(row_v.get("What_CuTheHoa") or row_v.get("What_Chuan") or "(Chưa có)")
         st.markdown("**Why:**")
         st.write(row_v.get("Why_CuTheHoa") or row_v.get("Why_Chuan") or "(Chưa có)")
+        st.markdown("**Where:**")
+        st.write(row_v.get("Where_CuTheHoa") or row_v.get("Where_Chuan") or "(Chưa có)")
         st.markdown("**How:**")
         st.write(row_v.get("How_CuTheHoa") or row_v.get("How_Chuan") or "(Chưa có)")
 
@@ -1474,6 +1527,11 @@ def show_ketluan_giaoviec_page(base_dir, active_data_dir, current_user="System",
     shared_data_dir, pending_sync_dir, vanban_dir = _ensure_dirs(base_dir)
 
     p_cb = _tim_file_thamso_giaoviec(base_dir, active_data_dir, ["Thamso_canbo.xlsx"])
+    p_dm = _tim_file_thamso_giaoviec(
+        base_dir,
+        active_data_dir,
+        ["Thamso_daumuc_giaoviec.xlsx", "Thamso_giaoviec.xlsx", "Thamso_KM.xlsx"],
+    )
     p_luu = os.path.join(shared_data_dir, "Ds_KetLuan_GiaoViec.xlsx")
 
     df_cb_gv = pd.DataFrame()
@@ -1482,6 +1540,13 @@ def show_ketluan_giaoviec_page(base_dir, active_data_dir, current_user="System",
             df_cb_gv = _chuan_hoa_canbo_4cot(pd.read_excel(p_cb, dtype={"MaNV": str}, engine="openpyxl"))
         except Exception as e:
             st.warning(f"⚠️ Không đọc được `Thamso_canbo.xlsx`: {e}")
+
+    df_dm, df_pc = pd.DataFrame(), pd.DataFrame()
+    if p_dm and os.path.exists(p_dm):
+        try:
+            df_dm, df_pc = _load_daumuc_giaoviec_cached(p_dm)
+        except Exception as e:
+            st.warning(f"⚠️ Không đọc được bảng tham số đầu việc `{os.path.basename(p_dm)}`: {e}")
 
     df_kl, df_dv = _load_luu_giaoviec(p_luu)
     df_kl = _chuan_hoa_df_chuoi(df_kl, _KL_TEXT_COLS)
@@ -1512,12 +1577,13 @@ def show_ketluan_giaoviec_page(base_dir, active_data_dir, current_user="System",
         st.markdown("---")
         if che_do_tab1.startswith("1"):
             _render_che_do_soan_ket_luan(
-                df_kl, p_luu, pending_sync_dir, vanban_dir, nv_opts, nv_labels, current_user,
+                df_kl, p_luu, pending_sync_dir, vanban_dir, nv_opts, nv_labels, current_user, phong_opts=phong_opts,
             )
         else:
             _render_che_do_giao_viec(
                 df_kl, df_dv, p_luu, pending_sync_dir, nv_opts, nv_labels, phong_opts,
                 df_cb_gv, goi_y_ptp, goi_y_tp, goi_y_pgd, goi_y_gd,
+                df_dm=df_dm, df_pc=df_pc,
             )
 
     with tab2:
@@ -1538,6 +1604,12 @@ def show_ketluan_giaoviec_page(base_dir, active_data_dir, current_user="System",
             )
             sel_id = st.selectbox("Chọn mã kết luận để đọc:", options=df_kl["MaKetLuan"].astype(str).tolist(), key="gv_tab3_sel")
             r_kl = df_kl[df_kl["MaKetLuan"].astype(str) == sel_id].iloc[0]
-            fp = str(r_kl.get("FileVanBan", "") or "")
-            txt = open(fp, "r", encoding="utf-8").read() if (fp and os.path.exists(fp)) else str(r_kl.get("NoiDungKetLuan", "") or "")
+            txt = _build_vanban_text_from_row(r_kl, nv_labels=nv_labels)
             st.text_area("Nội dung kết luận đã lưu", value=txt, height=260, disabled=True, key="gv_tab3_txt")
+            st.download_button(
+                label=f"⬇️ Tải văn bản ({sel_id}.txt)",
+                data=txt.encode("utf-8"),
+                file_name=f"{sel_id}.txt",
+                mime="text/plain",
+                key=f"gv_dl_txt_{sel_id}",
+            )
