@@ -144,7 +144,9 @@ GSHEET_SECRET_MAP = {
     "gl_tienmo": "SHEET_ID_TIENMO",
     "ds_loi": "SHEET_ID_DS_LOI",
     "ds_dangkynoplinh": "SHEET_ID_DANGKYNOPLINH",
+    "ds_ketluangiaoviec": "SHEET_ID_KETLUANGIAOVIEC",
 }
+
 
 _ORIG_READ_EXCEL = pd.read_excel
 _ORIG_TO_EXCEL = pd.DataFrame.to_excel
