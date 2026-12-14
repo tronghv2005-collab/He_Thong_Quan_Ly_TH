@@ -8,6 +8,7 @@ import hashlib
 import shutil
 import uuid
 import time
+import inspect
 
 # Import trực tiếp module_giaoviec và các module báo cáo
 import module_giaoviec
@@ -599,6 +600,91 @@ def hash_password(password):
     return hashlib.sha256(str(password).encode('utf-8')).hexdigest()
 
 
+def _set_user_session(
+    ma_nv: str,
+    ten_nv: str,
+    nhom_quyen: str,
+    chuc_danh: str = "",
+    co_so: str = "",
+    don_vi: str = "",
+):
+    """Lưu đồng bộ thông tin phiên đăng nhập theo Mã NV duy nhất."""
+    clean_ma = str(ma_nv or "").strip()
+    clean_ten = str(ten_nv or "").strip() or clean_ma
+    clean_quyen = str(nhom_quyen or "").strip().upper() or "NV"
+    clean_chucdanh = str(chuc_danh or "").strip()
+    clean_coso = str(co_so or "").strip()
+    clean_donvi = str(don_vi or "").strip()
+
+    st.session_state.current_manv = clean_ma
+    st.session_state.current_user = clean_ten
+    st.session_state.current_role = clean_quyen
+    st.session_state.current_chucdanh = clean_chucdanh
+    st.session_state.current_coso = clean_coso
+    st.session_state.current_donvi = clean_donvi
+
+    # Lưu object thống nhất để các module truy xuất trực tiếp không cần tra ngược tên
+    st.session_state.auth_user = {
+        "ma_nv": clean_ma,
+        "ho_ten": clean_ten,
+        "chuc_danh": clean_chucdanh,
+        "nhom_quyen": clean_quyen,
+        "co_so": clean_coso,
+        "don_vi": clean_donvi,
+    }
+
+
+def _clear_user_session():
+    st.session_state.logged_in = False
+    st.session_state.current_user = None
+    st.session_state.current_manv = None
+    st.session_state.current_role = None
+    st.session_state.current_chucdanh = None
+    st.session_state.current_coso = None
+    st.session_state.current_donvi = None
+    st.session_state.auth_user = None
+    st.session_state.force_change_pass = False
+
+
+def _call_giaoviec_page(base_dir, active_data_dir):
+    """Gọi module_giaoviec.show_ketluan_giaoviec_page và truyền đủ ngữ cảnh định danh theo MaNV."""
+    fn = module_giaoviec.show_ketluan_giaoviec_page
+    payload = {
+        "base_dir": base_dir,
+        "active_data_dir": active_data_dir,
+        "current_user": st.session_state.get("current_user", "System"),
+        "current_role": st.session_state.get("current_role", "NV"),
+        "current_manv": st.session_state.get("current_manv", ""),
+        "ma_nv": st.session_state.get("current_manv", ""),
+        "current_chucdanh": st.session_state.get("current_chucdanh", ""),
+        "chuc_danh": st.session_state.get("current_chucdanh", ""),
+        "nhom_quyen": st.session_state.get("current_role", "NV"),
+        "current_coso": st.session_state.get("current_coso", ""),
+        "current_donvi": st.session_state.get("current_donvi", ""),
+        "auth_user": st.session_state.get("auth_user", {}),
+    }
+
+    try:
+        sig = inspect.signature(fn)
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if accepts_var_kw:
+            fn(**payload)
+        else:
+            accepted_kwargs = {
+                k: v for k, v in payload.items() if k in sig.parameters
+            }
+            fn(**accepted_kwargs)
+    except TypeError:
+        fn(
+            base_dir=base_dir,
+            active_data_dir=active_data_dir,
+            current_user=st.session_state.get("current_user", "System"),
+            current_role=st.session_state.get("current_role", "NV"),
+        )
+
+
 def check_login_system(base_dir):
     param_dir = os.path.join(base_dir, "parameters")
     path_canbo = os.path.join(param_dir, "Thamso_canbo.xlsx")
@@ -608,9 +694,9 @@ def check_login_system(base_dir):
     if not os.path.exists(path_canbo):
         try:
             df_init_cb = pd.DataFrame([
-                {'MaNV': 'admin', 'MatKhau': hash_password('admin123'), 'TrangThai': False, 'TenNV': 'Quản trị viên Hệ thống', 'NhomQuyen': 'ADMIN', 'CoSo': 'Toàn trung tâm', 'DonVi': '990'},
-                {'MaNV': '97474', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '97474 - Nguyễn Văn A', 'NhomQuyen': 'KSV', 'CoSo': 'Cơ sở 1', 'DonVi': '990.1.GDV'},
-                {'MaNV': '67890', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '67890 - Trần Thị B', 'NhomQuyen': 'NV', 'CoSo': 'Cơ sở 2', 'DonVi': '990.3.GDV'}
+                {'MaNV': 'admin', 'MatKhau': hash_password('admin123'), 'TrangThai': False, 'TenNV': 'Quản trị viên Hệ thống', 'ChucDanh': 'Quản trị hệ thống', 'NhomQuyen': 'ADMIN', 'CoSo': 'Toàn trung tâm', 'DonVi': '990'},
+                {'MaNV': '97474', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '97474 - Nguyễn Văn A', 'ChucDanh': 'Kiểm soát viên', 'NhomQuyen': 'KSV', 'CoSo': 'Cơ sở 1', 'DonVi': '990.1.GDV'},
+                {'MaNV': '67890', 'MatKhau': hash_password('00'), 'TrangThai': True, 'TenNV': '67890 - Trần Thị B', 'ChucDanh': 'Nhân viên', 'NhomQuyen': 'NV', 'CoSo': 'Cơ sở 2', 'DonVi': '990.3.GDV'}
             ])
             df_init_cb['MaNV'] = df_init_cb['MaNV'].astype(str)
             df_init_cb['MatKhau'] = df_init_cb['MatKhau'].astype(str)
@@ -626,16 +712,19 @@ def check_login_system(base_dir):
         except Exception:
             pass
 
-    if 'logged_in' not in st.session_state:
-        st.session_state.logged_in = False
-    if 'current_user' not in st.session_state:
-        st.session_state.current_user = None
-    if 'current_manv' not in st.session_state:
-        st.session_state.current_manv = None
-    if 'current_role' not in st.session_state:
-        st.session_state.current_role = None
-    if 'force_change_pass' not in st.session_state:
-        st.session_state.force_change_pass = False
+    for key, default_val in [
+        ("logged_in", False),
+        ("current_user", None),
+        ("current_manv", None),
+        ("current_role", None),
+        ("current_chucdanh", None),
+        ("current_coso", None),
+        ("current_donvi", None),
+        ("auth_user", None),
+        ("force_change_pass", False),
+    ]:
+        if key not in st.session_state:
+            st.session_state[key] = default_val
 
     if not st.session_state.logged_in:
         st.set_page_config(
@@ -656,14 +745,18 @@ def check_login_system(base_dir):
                 if submit_login:
                     try:
                         df_cb = pd.read_excel(path_canbo, dtype={'MaNV': str, 'MatKhau': str})
-                        df_cb['MaNV'] = df_cb['MaNV'].str.strip()
-                        df_cb['MatKhau'] = df_cb['MatKhau'].str.strip()
+                        df_cb.columns = [str(c).strip() for c in df_cb.columns]
+                        df_cb['MaNV'] = df_cb['MaNV'].fillna("").astype(str).str.strip()
+                        df_cb['MatKhau'] = df_cb['MatKhau'].fillna("").astype(str).str.strip()
 
-                        user_row = df_cb[df_cb['MaNV'] == username.strip()]
+                        clean_input_ma = username.strip()
+                        user_row = df_cb[df_cb['MaNV'].str.lower() == clean_input_ma.lower()]
 
                         if not user_row.empty:
-                            db_pass = str(user_row.iloc[0]['MatKhau']).strip()
-                            raw_trang_thai = user_row.iloc[0]['TrangThai']
+                            row_data = user_row.iloc[0]
+                            db_ma_nv = str(row_data.get('MaNV', clean_input_ma)).strip()
+                            db_pass = str(row_data.get('MatKhau', '')).strip()
+                            raw_trang_thai = row_data.get('TrangThai', False)
 
                             if isinstance(raw_trang_thai, str):
                                 is_first_login = raw_trang_thai.strip().lower() in ['true', '1', 'yes', 't']
@@ -674,18 +767,44 @@ def check_login_system(base_dir):
                             input_hashed = hash_password(input_pass_clean)
 
                             if db_pass == input_hashed or db_pass == input_pass_clean:
-                                col_ten = next((c for c in df_cb.columns if 'ten' in str(c).lower() or 'tên' in str(c).lower()), None)
-                                col_quyen = next((c for c in df_cb.columns if 'quyen' in str(c).lower() or 'nhom' in str(c).lower()), None)
+                                col_ten = next(
+                                    (c for c in df_cb.columns if c.lower().replace("_", "") in ["tennv", "tencb", "tencanbo", "hoten"] or "ten" in c.lower() or "tên" in c.lower()),
+                                    None,
+                                )
+                                col_quyen = next(
+                                    (c for c in df_cb.columns if c.lower().replace("_", "") in ["nhomquyen", "quyen", "quyền"] or "quyen" in c.lower() or "nhom" in c.lower()),
+                                    None,
+                                )
+                                col_chucdanh = next(
+                                    (c for c in df_cb.columns if c.lower().replace("_", "") in ["chucdanh", "chứcvụ", "chucvu", "vaitro"]),
+                                    None,
+                                )
+                                col_coso = next(
+                                    (c for c in df_cb.columns if c.lower().replace("_", "") in ["coso", "cơsở"]),
+                                    None,
+                                )
+                                col_donvi = next(
+                                    (c for c in df_cb.columns if c.lower().replace("_", "") in ["donvi", "đơnvị", "madonvi"]),
+                                    None,
+                                )
 
-                                ten_nv = str(user_row.iloc[0][col_ten]).strip() if (col_ten and pd.notnull(user_row.iloc[0][col_ten])) else username.strip()
-                                nhom_quyen = str(user_row.iloc[0][col_quyen]).strip().upper() if (col_quyen and pd.notnull(user_row.iloc[0][col_quyen])) else "NV"
+                                ten_nv = str(row_data[col_ten]).strip() if (col_ten and pd.notnull(row_data[col_ten]) and str(row_data[col_ten]).strip()) else db_ma_nv
+                                nhom_quyen = str(row_data[col_quyen]).strip().upper() if (col_quyen and pd.notnull(row_data[col_quyen]) and str(row_data[col_quyen]).strip()) else "NV"
+                                chuc_danh = str(row_data[col_chucdanh]).strip() if (col_chucdanh and pd.notnull(row_data[col_chucdanh]) and str(row_data[col_chucdanh]).strip()) else nhom_quyen
+                                co_so = str(row_data[col_coso]).strip() if (col_coso and pd.notnull(row_data[col_coso])) else ""
+                                don_vi = str(row_data[col_donvi]).strip() if (col_donvi and pd.notnull(row_data[col_donvi])) else ""
 
-                                if username.strip().lower() == "admin":
+                                if db_ma_nv.lower() == "admin":
                                     nhom_quyen = "ADMIN"
 
-                                st.session_state.current_manv = username.strip()
-                                st.session_state.current_user = ten_nv
-                                st.session_state.current_role = nhom_quyen
+                                _set_user_session(
+                                    ma_nv=db_ma_nv,
+                                    ten_nv=ten_nv,
+                                    nhom_quyen=nhom_quyen,
+                                    chuc_danh=chuc_danh,
+                                    co_so=co_so,
+                                    don_vi=don_vi,
+                                )
                                 st.session_state.logged_in = True
 
                                 if nhom_quyen == "ADMIN":
@@ -839,14 +958,13 @@ default_kp_start = date(prev_month_year, prev_month, 1)
 default_kp_end = date(prev_month_year, prev_month, last_day_of_prev_month)
 
 # ==================== THANH ĐIỀU HƯỚNG (SIDEBAR) ====================
-st.sidebar.markdown(f"👤 **Tài khoản:** {st.session_state.current_user}")
-st.sidebar.markdown(f"🔑 **Phân quyền:** `{st.session_state.current_role}`")
+st.sidebar.markdown(f"🆔 **Mã NV:** `{st.session_state.current_manv}`")
+st.sidebar.markdown(f"👤 **Cán bộ:** {st.session_state.current_user}")
+if st.session_state.get("current_chucdanh"):
+    st.sidebar.markdown(f"💼 **Chức danh:** {st.session_state.current_chucdanh}")
+st.sidebar.markdown(f"🔑 **Nhóm quyền:** `{st.session_state.current_role}`")
 if st.sidebar.button("🚪 Đăng xuất", use_container_width=True):
-    st.session_state.logged_in = False
-    st.session_state.current_user = None
-    st.session_state.current_manv = None
-    st.session_state.current_role = None
-    st.session_state.force_change_pass = False
+    _clear_user_session()
     st.rerun()
 
 st.sidebar.markdown("---")
@@ -887,12 +1005,7 @@ data_mode, active_data_dir = render_data_source_selector(req_files, report_type)
 
 # ==================== XỬ LÝ CÁC MODULE ====================
 if report_type == "📋 Quản Trị Kết Luận & Giao Việc":
-    module_giaoviec.show_ketluan_giaoviec_page(
-        base_dir=BASE_DIR,
-        active_data_dir=active_data_dir,
-        current_user=st.session_state.get("current_user", "System"),
-        current_role=st.session_state.get("current_role", "NV"),
-    )
+    _call_giaoviec_page(BASE_DIR, active_data_dir)
 
 elif report_type == "💵 Giao Dịch Tiền Mới":
     if nhap_tien_moi:
