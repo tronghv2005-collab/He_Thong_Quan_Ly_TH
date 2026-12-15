@@ -159,6 +159,28 @@ def _extract_manv_list(raw_val):
     return out
 
 
+def _tach_ma_tu_chuoi_ma_ten(raw_val):
+    """
+    Trích xuất danh sách Mã cán bộ từ chuỗi có dạng '29333-Trịnh Hoàng Thanh',
+    '29333 - Trịnh Hoàng Thanh', hoặc nhiều người cách nhau bởi ';', ',', '|', xuống dòng.
+    Luôn lấy dãy mã đứng trước dấu gạch ngang '-'.
+    """
+    s = _strip_dot_zero_text(raw_val)
+    if not s:
+        return []
+    tokens = re.split(r"\s*(?:;|,|\||\r?\n)\s*", s)
+    out = []
+    for tok in tokens:
+        t = _strip_dot_zero_text(tok)
+        if not t:
+            continue
+        head = re.split(r"\s*[-–—]\s*", t, maxsplit=1)[0]
+        ma_c = _norm_manv_id(head)
+        if ma_c and ma_c not in out:
+            out.append(ma_c)
+    return out
+
+
 def _chuan_hoa_gach_dau_dong(raw_text, min_lines, prefix_title=""):
     """Chuẩn hóa nội dung thành các dòng gạch đầu dòng ('- ...'), đảm bảo tối thiểu min_lines dòng."""
     lines_out = []
@@ -370,19 +392,19 @@ def _chuan_hoa_canbo_4cot(df_cb, df_phonghub=None):
         ten_to_pgd = dict(zip(df_phonghub["Tenphonghub"].str.upper(), df_phonghub["PGĐPT"]))
 
         def _resolve_ma_phong(r):
-            mph = _strip_dot_zero_text(r.get("Maphonghub", ""))
             ph = str(r.get("PHONG", "") or "").strip()
+            mph = _strip_dot_zero_text(r.get("Maphonghub", ""))
             dv = _strip_dot_zero_text(r.get("DonVi", ""))
-            for cand in (mph, ph, dv):
+            for cand in (ph, mph, dv):
                 if cand:
                     return ten_to_ma.get(cand.upper(), cand)
             return ""
 
         def _resolve_ten_phong(r):
-            mph = _strip_dot_zero_text(r.get("Maphonghub", ""))
             ph = str(r.get("PHONG", "") or "").strip()
+            mph = _strip_dot_zero_text(r.get("Maphonghub", ""))
             dv = _strip_dot_zero_text(r.get("DonVi", ""))
-            for cand in (mph, ph, dv):
+            for cand in (ph, mph, dv):
                 if cand and cand.upper() in ma_to_ten:
                     return ma_to_ten[cand.upper()]
             return ph or mph or dv
@@ -399,7 +421,7 @@ def _chuan_hoa_canbo_4cot(df_cb, df_phonghub=None):
         out["_TEN_PHONG"] = out.apply(_resolve_ten_phong, axis=1)
         out["PGĐ PT"] = out.apply(_resolve_pgd_pt, axis=1)
     else:
-        out["_MA_PHONG"] = out.apply(lambda r: r["Maphonghub"] or r["PHONG"] or r["DonVi"], axis=1)
+        out["_MA_PHONG"] = out.apply(lambda r: r["PHONG"] or r["Maphonghub"] or r["DonVi"], axis=1)
         out["_TEN_PHONG"] = out.apply(lambda r: r["PHONG"] or r["Maphonghub"] or r["DonVi"], axis=1)
 
     def _build_label(r):
@@ -412,7 +434,50 @@ def _chuan_hoa_canbo_4cot(df_cb, df_phonghub=None):
     return out.reset_index(drop=True)
 
 
+def _lay_phong_cua_canbo_duoc_phe_duyet(ma_nv_cb, df_cb_gv=None, df_phonghub=None):
+    """
+    Căn cứ vào Mã cán bộ được phê duyệt công việc (cán bộ chủ trì đầu việc)
+    -> tra cột PHONG của Thamso_canbo -> đối chiếu với Maphonghub của thamso_phonghub.
+    Trả về (ma_phong_hub, ten_phong_hub, phong_raw).
+    """
+    ma_cb = _norm_manv_id(ma_nv_cb)
+    phong_raw = ""
+
+    if ma_cb and df_cb_gv is not None and not df_cb_gv.empty:
+        ma_col = "_MA_NV" if "_MA_NV" in df_cb_gv.columns else ("MaNV" if "MaNV" in df_cb_gv.columns else None)
+        if ma_col:
+            matched_cb = df_cb_gv[df_cb_gv[ma_col].apply(_norm_manv_id) == ma_cb]
+            if not matched_cb.empty:
+                r_cb = matched_cb.iloc[0]
+                for col_p in ["PHONG", "_MA_PHONG", "Maphonghub", "DonVi"]:
+                    if col_p in matched_cb.columns:
+                        val_p = _strip_dot_zero_text(r_cb.get(col_p, ""))
+                        if val_p:
+                            phong_raw = val_p
+                            break
+
+    phong_raw_u = phong_raw.strip().upper()
+    ma_phong_hub = phong_raw
+    ten_phong_hub = phong_raw
+
+    if phong_raw_u and df_phonghub is not None and not df_phonghub.empty:
+        matched_ph = df_phonghub[
+            (df_phonghub["Maphonghub"].astype(str).str.strip().str.upper() == phong_raw_u)
+            | (df_phonghub["Tenphonghub"].astype(str).str.strip().str.upper() == phong_raw_u)
+        ]
+        if not matched_ph.empty:
+            r_ph = matched_ph.iloc[0]
+            ma_phong_hub = _strip_dot_zero_text(r_ph.get("Maphonghub", "")) or phong_raw
+            ten_phong_hub = str(r_ph.get("Tenphonghub", "") or ma_phong_hub).strip()
+
+    return ma_phong_hub, ten_phong_hub, phong_raw
+
+
 def _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, ma_phong_chon):
+    """
+    Map phòng với cột Maphonghub của thamso_phonghub -> lấy danh sách mã TP và PGĐPT
+    (tách phần mã trước dấu '-' từ các cột TP và PGĐPT).
+    """
     ma_p = _strip_dot_zero_text(ma_phong_chon)
     if not ma_p:
         return [], [], ""
@@ -424,63 +489,21 @@ def _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, ma_phong_chon):
 
     if df_phonghub is not None and not df_phonghub.empty:
         matched = df_phonghub[
-            (df_phonghub["Maphonghub"].str.upper() == ma_p.upper())
-            | (df_phonghub["Tenphonghub"].str.upper() == ma_p.upper())
+            (df_phonghub["Maphonghub"].astype(str).str.strip().str.upper() == ma_p.upper())
+            | (df_phonghub["Tenphonghub"].astype(str).str.strip().str.upper() == ma_p.upper())
         ]
         if not matched.empty:
             r0 = matched.iloc[0]
             ma_phong_chuan = _strip_dot_zero_text(r0.get("Maphonghub", "")) or ma_p
             ten_phong = str(r0.get("Tenphonghub", "") or ma_phong_chuan).strip()
-            for ma_tp in _extract_manv_list(r0.get("TP", "")):
+            for ma_tp in _tach_ma_tu_chuoi_ma_ten(r0.get("TP", "")):
                 if ma_tp and ma_tp not in tp_list:
                     tp_list.append(ma_tp)
-            for ma_pgd in _extract_manv_list(r0.get("PGĐPT", "")):
-                if ma_pgd and ma_pgd not in pgd_list:
-                    pgd_list.append(ma_pgd)
-
-    if not tp_list and df_cb_gv is not None and not df_cb_gv.empty:
-        ld_phong = df_cb_gv[
-            (df_cb_gv["_MA_PHONG"].str.upper() == ma_phong_chuan.upper())
-            & (
-                df_cb_gv["_CAPBAC_GV"]
-                .fillna("")
-                .astype(str)
-                .str.strip()
-                .str.upper()
-                .isin(["TP", "TRƯỞNG PHÒNG", "TRUONG PHONG"])
-            )
-        ]
-        for nv in ld_phong["_MA_NV"].tolist():
-            nv_c = _norm_manv_id(nv)
-            if nv_c and nv_c not in tp_list:
-                tp_list.append(nv_c)
-
-    if not pgd_list and df_cb_gv is not None and not df_cb_gv.empty:
-        cb_phong = df_cb_gv[df_cb_gv["_MA_PHONG"].str.upper() == ma_phong_chuan.upper()]
-        for _, r_cb in cb_phong.iterrows():
-            for ma_pgd in _extract_manv_list(r_cb.get("PGĐ PT", "")):
+            for ma_pgd in _tach_ma_tu_chuoi_ma_ten(r0.get("PGĐPT", "")):
                 if ma_pgd and ma_pgd not in pgd_list:
                     pgd_list.append(ma_pgd)
 
     return tp_list, pgd_list, ten_phong
-
-
-def _xac_dinh_phong_cua_canbo(ma_nv_chu_tri, phong_nhan_fallback="", df_cb_gv=None):
-    ma_ct = _norm_manv_id(ma_nv_chu_tri)
-    if ma_ct and df_cb_gv is not None and not df_cb_gv.empty:
-        m_cb = df_cb_gv[df_cb_gv["_MA_NV"].astype(str).str.strip().str.upper() == ma_ct]
-        if not m_cb.empty:
-            r_cb = m_cb.iloc[0]
-            for cand in [
-                r_cb.get("_MA_PHONG", ""),
-                r_cb.get("PHONG", ""),
-                r_cb.get("Maphonghub", ""),
-                r_cb.get("DonVi", ""),
-            ]:
-                c_val = _strip_dot_zero_text(cand)
-                if c_val:
-                    return c_val
-    return _strip_dot_zero_text(phong_nhan_fallback)
 
 
 def _goi_y_nhom_canbo_theo_capbac(df_cb_gv, keywords):
@@ -512,114 +535,95 @@ def _xac_dinh_chuc_danh_va_quyen_cham_diem(
     row_dv, target_manv, current_user="", current_role="", df_cb_gv=None, df_phonghub=None
 ):
     """
-    Xác định quyền chấm điểm 3 tiêu chí theo đúng nguyên tắc:
     1. Giám đốc (GD): chấm điểm cho tất cả mọi người -> cột *_GD.
-    2. PGĐ phụ trách (PGD) / Trưởng phòng (TP): chỉ chấm điểm cho cán bộ thuộc phòng/đơn vị mình phụ trách -> cột *_PGD / *_TP.
-    3. Các cán bộ khác / đơn vị khác: chỉ duyệt, không chấm điểm, 3 trường hiển thị mờ (disabled=True) không cho nhập.
+    2. Căn cứ vào Mã cán bộ được phê duyệt công việc (MaNV_ChuTri):
+       - Tra cột PHONG của Thamso_canbo -> map với Maphonghub của thamso_phonghub.
+       - Lấy TP (cột TP) và PGĐPT (cột PGĐPT) của phòng đó (tách mã trước '-').
+       - Nếu người đang thực hiện phê duyệt là TP của phòng đó -> chấm điểm vào cột *_TP.
+       - Nếu người đang thực hiện phê duyệt là PGĐPT của phòng đó -> chấm điểm vào cột *_PGD.
+       - Nếu người phê duyệt công việc KHÔNG phải là TP/PGĐPT của cán bộ được phê duyệt
+         -> lập tức khóa mờ (can_score=False -> disabled=True) không cho nhập.
     """
-    ma_u = _lay_ma_nv_nguoi_dung(target_manv, current_user, df_cb_gv=df_cb_gv)
+    ma_nguoi_phe_duyet = _lay_ma_nv_nguoi_dung(target_manv, current_user, df_cb_gv=df_cb_gv)
     role_u = str(current_role or "").strip().upper()
-    chu_tri_code = _norm_manv_id(row_dv.get("MaNV_ChuTri", ""))
-    phong_cb = _xac_dinh_phong_cua_canbo(
-        chu_tri_code,
-        phong_nhan_fallback=row_dv.get("PhongNhan", ""),
-        df_cb_gv=df_cb_gv,
+
+    ma_cb_duoc_phe_duyet = _norm_manv_id(row_dv.get("MaNV_ChuTri", ""))
+    ma_phong_hub, ten_phong_hub, phong_raw = _lay_phong_cua_canbo_duoc_phe_duyet(
+        ma_cb_duoc_phe_duyet, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
     )
-    phong_cb_u = str(phong_cb or "").strip().upper()
+    phong_label = ten_phong_hub or ma_phong_hub or phong_raw or "—"
 
     gd_ids = set(_goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["GIÁM ĐỐC", "GIAM DOC", "GĐ", "GD"]))
-    is_gd = (role_u in {"GD", "GĐ", "GIÁM ĐỐC", "GIAM DOC"}) or (ma_u and ma_u in gd_ids)
+    is_gd = (role_u in {"GD", "GĐ", "GIÁM ĐỐC", "GIAM DOC"}) or (
+        ma_nguoi_phe_duyet and ma_nguoi_phe_duyet in gd_ids
+    )
 
     if is_gd:
         return {
             "can_score": True,
             "tag": "GD",
             "label_chuc_danh": "Giám đốc (GD)",
-            "ly_do": "Giám đốc chấm điểm cho tất cả mọi người -> cập nhật TienDo_GD, ChatLuong_GD, PhoiHop_GD.",
-            "phong_canbo": phong_cb,
+            "ly_do": (
+                f"Giám đốc duyệt hoàn thành cho CB {ma_cb_duoc_phe_duyet or '—'} (Phòng: {phong_label}) "
+                "-> cập nhật TienDo_GD, ChatLuong_GD, PhoiHop_GD."
+            ),
+            "phong_canbo": ma_phong_hub,
         }
 
-    phong_u = ""
-    capbac_u = ""
-    if ma_u and df_cb_gv is not None and not df_cb_gv.empty:
-        m_u = df_cb_gv[df_cb_gv["_MA_NV"].astype(str).str.strip().str.upper() == ma_u]
-        if not m_u.empty:
-            row_u = m_u.iloc[0]
-            phong_u = _strip_dot_zero_text(
-                row_u.get("_MA_PHONG", "") or row_u.get("PHONG", "") or row_u.get("Maphonghub", "")
-            ).upper()
-            capbac_u = re.sub(r"\s+", " ", str(row_u.get("_CAPBAC_GV", "") or "").strip().upper())
-
-    pgd_pt_cua_cb = []
-    if chu_tri_code and df_cb_gv is not None and not df_cb_gv.empty:
-        m_ct = df_cb_gv[df_cb_gv["_MA_NV"].astype(str).str.strip().str.upper() == chu_tri_code]
-        if not m_ct.empty:
-            pgd_pt_cua_cb = _extract_manv_list(m_ct.iloc[0].get("PGĐ PT", ""))
-
-    tp_phong, pgd_phong, _ = _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, phong_cb)
+    tp_phong, pgd_phong, _ = _lay_lanh_dao_theo_phonghub(
+        df_phonghub, df_cb_gv, ma_phong_hub or phong_raw
+    )
     tp_phong_set = {_norm_manv_id(x) for x in tp_phong if _norm_manv_id(x)}
-    pgd_phong_set = {_norm_manv_id(x) for x in (pgd_phong + pgd_pt_cua_cb) if _norm_manv_id(x)}
+    pgd_phong_set = {_norm_manv_id(x) for x in pgd_phong if _norm_manv_id(x)}
 
-    is_pgd_rank = (role_u in {"PGD", "PGĐ", "PGĐ PT", "PHÓ GIÁM ĐỐC", "PHO GIAM DOC"}) or any(
-        k in capbac_u for k in ["PHÓ GIÁM ĐỐC", "PHO GIAM DOC", "PGĐ", "PGD"]
-    )
-    if ma_u and (ma_u in pgd_phong_set or (is_pgd_rank and phong_u and phong_cb_u and phong_u == phong_cb_u)):
-        return {
-            "can_score": True,
-            "tag": "PGD",
-            "label_chuc_danh": "PGĐ Phụ trách (PGD)",
-            "ly_do": f"PGĐ phụ trách đơn vị/cán bộ ({phong_cb or '—'}) -> cập nhật TienDo_PGD, ChatLuong_PGD, PhoiHop_PGD.",
-            "phong_canbo": phong_cb,
-        }
-
-    is_tp_rank = (role_u in {"TP", "TRƯỞNG PHÒNG", "TRUONG PHONG"}) or (
-        ("PHÓ" not in capbac_u and "PHO" not in capbac_u)
-        and any(k in capbac_u for k in ["TRƯỞNG PHÒNG", "TRUONG PHONG", "TP"])
-    )
-    thuoc_dung_phong = bool(ma_u and phong_u and phong_cb_u and phong_u == phong_cb_u)
-    if ma_u and (ma_u in tp_phong_set or (is_tp_rank and thuoc_dung_phong)):
+    if ma_nguoi_phe_duyet and ma_nguoi_phe_duyet in tp_phong_set:
         return {
             "can_score": True,
             "tag": "TP",
-            "label_chuc_danh": "Trưởng phòng (TP)",
-            "ly_do": f"TP phụ trách trực tiếp cán bộ thuộc {phong_cb or '—'} -> cập nhật TienDo_TP, ChatLuong_TP, PhoiHop_TP.",
-            "phong_canbo": phong_cb,
+            "label_chuc_danh": f"Trưởng phòng ({phong_label})",
+            "ly_do": (
+                f"Người phê duyệt ({ma_nguoi_phe_duyet}) là TP của phòng {phong_label} "
+                f"(CB được phê duyệt: {ma_cb_duoc_phe_duyet or '—'}) -> cập nhật TienDo_TP, ChatLuong_TP, PhoiHop_TP."
+            ),
+            "phong_canbo": ma_phong_hub,
+        }
+
+    if ma_nguoi_phe_duyet and ma_nguoi_phe_duyet in pgd_phong_set:
+        return {
+            "can_score": True,
+            "tag": "PGD",
+            "label_chuc_danh": f"PGĐ Phụ trách ({phong_label})",
+            "ly_do": (
+                f"Người phê duyệt ({ma_nguoi_phe_duyet}) là PGĐPT của phòng {phong_label} "
+                f"(CB được phê duyệt: {ma_cb_duoc_phe_duyet or '—'}) -> cập nhật TienDo_PGD, ChatLuong_PGD, PhoiHop_PGD."
+            ),
+            "phong_canbo": ma_phong_hub,
         }
 
     return {
         "can_score": False,
         "tag": "",
-        "label_chuc_danh": capbac_u or role_u or "Cán bộ duyệt",
+        "label_chuc_danh": "Chỉ phê duyệt (Không chấm điểm)",
         "ly_do": (
-            f"Chỉ phê duyệt, không chấm điểm (cán bộ chủ trì thuộc phòng `{phong_cb or '—'}`, "
-            "không thuộc phạm vi chấm điểm của bạn) — các ô chấm điểm bị khóa mờ."
+            f"Người phê duyệt ({ma_nguoi_phe_duyet or '—'}) không phải TP/PGĐPT của phòng `{phong_label}` "
+            f"(CB được phê duyệt: `{ma_cb_duoc_phe_duyet or '—'}`) — 3 ô chấm điểm khóa mờ, không cho nhập."
         ),
-        "phong_canbo": phong_cb,
+        "phong_canbo": ma_phong_hub,
     }
 
 
 def _goi_y_theo_doi_4cot(df_cb_gv, ma_nv_chu_tri, ma_phong_chon="", df_phonghub=None):
     goi_y = []
     ma_ct_clean = _norm_manv_id(ma_nv_chu_tri)
-    phong_target = _strip_dot_zero_text(ma_phong_chon)
-
-    if df_cb_gv is not None and not df_cb_gv.empty:
-        row_ct = df_cb_gv[df_cb_gv["_MA_NV"] == ma_ct_clean]
-        if not row_ct.empty and not phong_target:
-            phong_target = _strip_dot_zero_text(row_ct.iloc[0].get("_MA_PHONG", ""))
+    ma_ph_cb, _, _ = _lay_phong_cua_canbo_duoc_phe_duyet(
+        ma_ct_clean, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+    )
+    phong_target = _strip_dot_zero_text(ma_ph_cb or ma_phong_chon)
 
     tp_phong, pgd_phong, _ = _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, phong_target)
     for nv in (tp_phong + pgd_phong):
         if nv and nv != ma_ct_clean and nv not in goi_y:
             goi_y.append(nv)
-
-    if df_cb_gv is not None and not df_cb_gv.empty:
-        row_ct = df_cb_gv[df_cb_gv["_MA_NV"] == ma_ct_clean]
-        if not row_ct.empty:
-            pgd_pt_val = row_ct.iloc[0].get("PGĐ PT", "")
-            for ma_pgd in _extract_manv_list(pgd_pt_val):
-                if ma_pgd and ma_pgd != ma_ct_clean and ma_pgd not in goi_y:
-                    goi_y.append(ma_pgd)
 
     return goi_y
 
@@ -2043,10 +2047,13 @@ def _render_che_do_giao_viec(
         )
 
         nv_theo_phong = []
-        if df_cb_gv is not None and not df_cb_gv.empty and "_MA_PHONG" in df_cb_gv.columns:
-            nv_theo_phong = df_cb_gv[
-                df_cb_gv["_MA_PHONG"].astype(str).str.strip().str.upper() == str(phong_nhan or "").strip().upper()
-            ]["_MA_NV"].tolist()
+        if df_cb_gv is not None and not df_cb_gv.empty:
+            nv_theo_phong = [
+                r["_MA_NV"]
+                for _, r in df_cb_gv.iterrows()
+                if _lay_phong_cua_canbo_duoc_phe_duyet(r["_MA_NV"], df_cb_gv=df_cb_gv, df_phonghub=df_phonghub)[0].upper()
+                == str(phong_nhan or "").strip().upper()
+            ]
 
         nv_chutri_choices = nv_theo_phong if (kieu_giao == "Giao PGĐ / Phòng" and nv_theo_phong) else nv_opts
         if st.session_state.get("gv_chutri_viec") not in nv_chutri_choices and nv_chutri_choices:
@@ -2059,10 +2066,16 @@ def _render_che_do_giao_viec(
             key="gv_chutri_viec",
         )
 
-        tp_phong, pgd_phong, ten_phong_hien_thi = _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, phong_nhan)
-        goi_y_td = _goi_y_theo_doi_4cot(df_cb_gv, chu_tri_viec, phong_nhan, df_phonghub=df_phonghub)
+        ma_ph_cb, ten_ph_cb, _ = _lay_phong_cua_canbo_duoc_phe_duyet(
+            chu_tri_viec, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+        )
+        phong_map_target = ma_ph_cb or phong_nhan
+        tp_phong, pgd_phong, ten_phong_hien_thi = _lay_lanh_dao_theo_phonghub(
+            df_phonghub, df_cb_gv, phong_map_target
+        )
+        goi_y_td = _goi_y_theo_doi_4cot(df_cb_gv, chu_tri_viec, phong_map_target, df_phonghub=df_phonghub)
 
-        phong_watch_sig = f"{kieu_giao}||{phong_nhan}||{','.join(tp_phong)}||{','.join(pgd_phong)}"
+        phong_watch_sig = f"{kieu_giao}||{phong_map_target}||{','.join(tp_phong)}||{','.join(pgd_phong)}"
         if kieu_giao == "Giao PGĐ / Phòng" and st.session_state.get("gv_last_phong_watch_sig") != phong_watch_sig:
             st.session_state["gv_last_phong_watch_sig"] = phong_watch_sig
             auto_td = [m for m in (tp_phong + pgd_phong) if m and m != chu_tri_viec]
@@ -2071,7 +2084,8 @@ def _render_che_do_giao_viec(
         tp_txt = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in tp_phong) if tp_phong else "—"
         pgd_txt = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in pgd_phong) if pgd_phong else "—"
         st.caption(
-            f"🏢 Đơn vị **{ten_phong_hien_thi}** (`{phong_nhan}`) — **TP:** {tp_txt} | **PGĐPT:** {pgd_txt}"
+            f"🏢 Phòng của CB `{chu_tri_viec}`: **{ten_ph_cb or ten_phong_hien_thi}** (`{phong_map_target}`) — "
+            f"**TP:** {tp_txt} | **PGĐPT:** {pgd_txt}"
         )
 
         phoi_hop_chon = st.multiselect(
@@ -2103,8 +2117,8 @@ def _render_che_do_giao_viec(
             nguoi_duyet_dau = _norm_manv_id(chu_tri_hop_kl)
             st.caption(f"➡️ Người phê duyệt công việc giao: **{_lay_ten_can_bo(nguoi_duyet_dau, df_cb_gv=df_cb_gv, nv_labels=nv_labels)}**")
         else:
-            default_tp_list = [m for m in (tp_phong or goi_y_tp) if m in nv_opts][:1]
-            default_pgd_list = [m for m in (pgd_phong or goi_y_pgd) if m in nv_opts][:1]
+            default_tp_list = [m for m in tp_phong if m in nv_opts][:1]
+            default_pgd_list = [m for m in pgd_phong if m in nv_opts][:1]
 
             c1, c2, c3, c4 = st.columns(4)
             ptp_chon = c1.multiselect(
@@ -2205,7 +2219,7 @@ def _render_che_do_giao_viec(
                     "Where_CuTheHoa": where_clean if is_ca_nhan else "",
                     "How_Chuan": how_clean,
                     "How_CuTheHoa": how_clean if is_ca_nhan else "",
-                    "PhongNhan": _strip_dot_zero_text(phong_nhan),
+                    "PhongNhan": _strip_dot_zero_text(phong_map_target),
                     "MaNV_ChuTri": chu_tri_clean,
                     "DS_PhoiHop": ";".join(_norm_manv_id(x) for x in phoi_hop_chon if _norm_manv_id(x)),
                     "DS_TheoDoi": ";".join(theo_doi_final),
@@ -2921,8 +2935,11 @@ def _render_danh_sach_va_duyet_viec(
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 mask = df_dv_clean["MaDauViecHeThong"].astype(str) == ma_chon
 
-                phong_gt_c = _strip_dot_zero_text(phong_gt)
                 chutri_gt_c = _norm_manv_id(chutri_gt)
+                ma_ph_gt, _, _ = _lay_phong_cua_canbo_duoc_phe_duyet(
+                    chutri_gt_c, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+                )
+                phong_gt_c = _strip_dot_zero_text(ma_ph_gt or phong_gt)
                 td_moi = [_norm_manv_id(x) for x in theo_doi_gt if _norm_manv_id(x)]
                 tp_p, pgd_p, _ = _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, phong_gt_c)
                 for m_ld in (tp_p + pgd_p):
