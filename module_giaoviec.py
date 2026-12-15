@@ -420,6 +420,7 @@ def _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, ma_phong_chon):
     tp_list = []
     pgd_list = []
     ten_phong = ma_p
+    ma_phong_chuan = ma_p
 
     if df_phonghub is not None and not df_phonghub.empty:
         matched = df_phonghub[
@@ -428,7 +429,8 @@ def _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, ma_phong_chon):
         ]
         if not matched.empty:
             r0 = matched.iloc[0]
-            ten_phong = str(r0.get("Tenphonghub", "") or ma_p).strip()
+            ma_phong_chuan = _strip_dot_zero_text(r0.get("Maphonghub", "")) or ma_p
+            ten_phong = str(r0.get("Tenphonghub", "") or ma_phong_chuan).strip()
             for ma_tp in _extract_manv_list(r0.get("TP", "")):
                 if ma_tp and ma_tp not in tp_list:
                     tp_list.append(ma_tp)
@@ -438,20 +440,27 @@ def _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, ma_phong_chon):
 
     if not tp_list and df_cb_gv is not None and not df_cb_gv.empty:
         ld_phong = df_cb_gv[
-            (df_cb_gv["_MA_PHONG"].str.upper() == ma_p.upper())
+            (df_cb_gv["_MA_PHONG"].str.upper() == ma_phong_chuan.upper())
             & (
                 df_cb_gv["_CAPBAC_GV"]
                 .fillna("")
                 .astype(str)
                 .str.strip()
                 .str.upper()
-                .isin(["TP", "PP", "TRƯỞNG PHÒNG", "TRUONG PHONG", "PHÓ TRƯỞNG PHÒNG", "PHO TRUONG PHONG"])
+                .isin(["TP", "TRƯỞNG PHÒNG", "TRUONG PHONG"])
             )
         ]
         for nv in ld_phong["_MA_NV"].tolist():
             nv_c = _norm_manv_id(nv)
             if nv_c and nv_c not in tp_list:
                 tp_list.append(nv_c)
+
+    if not pgd_list and df_cb_gv is not None and not df_cb_gv.empty:
+        cb_phong = df_cb_gv[df_cb_gv["_MA_PHONG"].str.upper() == ma_phong_chuan.upper()]
+        for _, r_cb in cb_phong.iterrows():
+            for ma_pgd in _extract_manv_list(r_cb.get("PGĐ PT", "")):
+                if ma_pgd and ma_pgd not in pgd_list:
+                    pgd_list.append(ma_pgd)
 
     return tp_list, pgd_list, ten_phong
 
@@ -2255,11 +2264,15 @@ def _render_danh_sach_va_duyet_viec(
     active_manv = _lay_ma_nv_nguoi_dung(current_manv, current_user, df_cb_gv=df_cb_gv)
     my_ten_nv = _lay_ten_can_bo(active_manv or current_user or current_manv, df_cb_gv=df_cb_gv, nv_labels=nv_labels)
     role_u = str(current_role or "").strip().upper()
+    is_giam_doc = (
+        role_u in {"ADMIN", "GD", "GĐ", "GIÁM ĐỐC", "GIAM DOC"}
+        or (active_manv in set(_goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["GIÁM ĐỐC", "GIAM DOC", "GĐ", "GD"])))
+    )
     xem_tat_ca_admin = False
-    if role_u == "ADMIN":
+    if role_u == "ADMIN" or is_giam_doc:
         xem_tat_ca_admin = st.checkbox(
-            "Chế độ ADMIN: Xem toàn bộ đầu việc (mặc định lọc theo Mã NV)",
-            value=False,
+            "Xem toàn bộ đầu việc (mặc định lọc theo Mã NV)",
+            value=bool(is_giam_doc),
             key="gv_admin_view_all",
         )
 
@@ -3135,7 +3148,7 @@ def _render_danh_sach_va_duyet_viec(
                     st.warning(f"Đã trả lại {ma_chon} để chỉnh sửa nội dung giao việc.")
                     st.rerun()
 
-    if trang_thai_cur == "Chờ phê duyệt kết quả":
+    if trang_thai_cur == "Chờ phê duyệt kết quả" or is_giam_doc:
         with st.container(border=True):
             st.markdown("#### 🏁 Phê duyệt kết quả công việc & Đánh giá 3 tiêu chí (Tiến độ / Chất lượng / Phối hợp — số nguyên)")
             tong_buoc_kq = max(len(chuoi_steps_resolved), 1)
@@ -3146,9 +3159,8 @@ def _render_danh_sach_va_duyet_viec(
             gd_names_g = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in scoring_groups.get("GD", [])) or "—"
 
             st.caption(
-                f"Bước hiện tại: **Bước {step_idx_cur + 1}/{tong_buoc_kq}** — "
-                f"Người duyệt kết quả nấc hiện tại: **{nguoi_duyet_kq_ten}** "
-                f"| Người đăng nhập: **{my_ten_nv}** (`{active_manv or '—'}`)"
+                f"Trạng thái hiện tại: **`{trang_thai_cur}`** — Bước hiện tại: **Bước {step_idx_cur + 1}/{tong_buoc_kq}** — "
+                f"Người duyệt nấc hiện tại: **{nguoi_duyet_kq_ten}** | Người đăng nhập: **{my_ten_nv}** (`{active_manv or '—'}`)"
             )
             st.caption(
                 f"🎯 Nhóm chấm điểm theo phòng cán bộ (`{scoring_groups.get('phong_canbo') or '—'}`): "
@@ -3160,85 +3172,72 @@ def _render_danh_sach_va_duyet_viec(
                 prefix_key=f"approve_{ma_chon}",
             )
 
-            if not co_quyen_duyet_nc:
-                st.warning(
-                    "Tài khoản đang đăng nhập không khớp người phê duyệt kết quả nấc hiện tại theo chuỗi duyệt "
-                    f"(Đang chờ: **{nguoi_duyet_kq_ten}**)."
-                )
-            else:
-                effective_score_roles = list(scoring_roles_mine)
-                if not effective_score_roles and role_u == "ADMIN":
-                    st.caption("Chế độ ADMIN: chọn vai trò cột điểm muốn ghi (nếu cần):")
-                    effective_score_roles = st.multiselect(
-                        "Vai trò chấm điểm (ADMIN)",
-                        options=["TP", "PGD", "GD"],
-                        default=[],
-                        key=f"gv_admin_score_roles_{ma_chon}",
+            effective_score_roles = list(scoring_roles_mine)
+            if is_giam_doc and "GD" not in effective_score_roles:
+                effective_score_roles.append("GD")
+            if not effective_score_roles and co_quyen_duyet_nc:
+                effective_score_roles = ["GD"] if role_u == "ADMIN" else ["TP", "PGD", "GD"]
+
+            scores_entered = {}
+            role_label_map = {
+                "TP": f"Trưởng phòng (TP — {tp_names_g})",
+                "PGD": f"PGĐ Phụ trách (PGĐPT — {pgd_names_g})",
+                "GD": f"Giám đốc (GĐ — {gd_names_g})",
+            }
+
+            if effective_score_roles and (co_quyen_duyet_nc or is_giam_doc):
+                for r_tag in effective_score_roles:
+                    st.markdown(f"**Chấm 3 tiêu chí (số nguyên) — {role_label_map.get(r_tag, r_tag)}**")
+                    sc1, sc2, sc3 = st.columns(3)
+
+                    def _init_sc_int(col_name, fallback=80):
+                        iv = _to_int_or_none(row_v.get(col_name, ""))
+                        return int(iv) if iv is not None else int(fallback)
+
+                    v_td = int(
+                        sc1.number_input(
+                            f"Tiến độ (`TienDo_{r_tag}`)",
+                            min_value=0,
+                            max_value=100,
+                            step=1,
+                            value=_init_sc_int(f"TienDo_{r_tag}", 80),
+                            key=f"gv_sc_td_{r_tag}_{ma_chon}",
+                        )
                     )
-
-                scores_entered = {}
-                role_label_map = {
-                    "TP": f"Trưởng phòng (TP — {tp_names_g})",
-                    "PGD": f"PGĐ Phụ trách (PGĐPT — {pgd_names_g})",
-                    "GD": f"Giám đốc (GĐ — {gd_names_g})",
-                }
-                if effective_score_roles:
-                    for r_tag in effective_score_roles:
-                        st.markdown(f"**Chấm 3 tiêu chí (số nguyên) — {role_label_map.get(r_tag, r_tag)}**")
-                        sc1, sc2, sc3 = st.columns(3)
-
-                        def _init_sc_int(col_name, fallback=80):
-                            iv = _to_int_or_none(row_v.get(col_name, ""))
-                            return int(iv) if iv is not None else int(fallback)
-
-                        v_td = int(
-                            sc1.number_input(
-                                f"Tiến độ (`TienDo_{r_tag}`)",
-                                min_value=0,
-                                max_value=100,
-                                step=1,
-                                value=_init_sc_int(f"TienDo_{r_tag}", 80),
-                                key=f"gv_sc_td_{r_tag}_{ma_chon}",
-                            )
+                    v_cl = int(
+                        sc2.number_input(
+                            f"Chất lượng (`ChatLuong_{r_tag}`)",
+                            min_value=0,
+                            max_value=100,
+                            step=1,
+                            value=_init_sc_int(f"ChatLuong_{r_tag}", 80),
+                            key=f"gv_sc_cl_{r_tag}_{ma_chon}",
                         )
-                        v_cl = int(
-                            sc2.number_input(
-                                f"Chất lượng (`ChatLuong_{r_tag}`)",
-                                min_value=0,
-                                max_value=100,
-                                step=1,
-                                value=_init_sc_int(f"ChatLuong_{r_tag}", 80),
-                                key=f"gv_sc_cl_{r_tag}_{ma_chon}",
-                            )
-                        )
-                        v_ph = int(
-                            sc3.number_input(
-                                f"Phối hợp (`PhoiHop_{r_tag}`)",
-                                min_value=0,
-                                max_value=100,
-                                step=1,
-                                value=_init_sc_int(f"PhoiHop_{r_tag}", 80),
-                                key=f"gv_sc_ph_{r_tag}_{ma_chon}",
-                            )
-                        )
-                        scores_entered[r_tag] = {
-                            "TienDo": int(v_td),
-                            "ChatLuong": int(v_cl),
-                            "PhoiHop": int(v_ph),
-                        }
-                else:
-                    st.info(
-                        "Tài khoản hiện tại không thuộc nhóm **TP / PGĐPT / GĐ** của cán bộ chủ trì theo bảng tham số "
-                        "— chỉ thực hiện thao tác phê duyệt/trả lại luồng, không ghi điểm 3 tiêu chí."
                     )
+                    v_ph = int(
+                        sc3.number_input(
+                            f"Phối hợp (`PhoiHop_{r_tag}`)",
+                            min_value=0,
+                            max_value=100,
+                            step=1,
+                            value=_init_sc_int(f"PhoiHop_{r_tag}", 80),
+                            key=f"gv_sc_ph_{r_tag}_{ma_chon}",
+                        )
+                    )
+                    scores_entered[r_tag] = {
+                        "TienDo": int(v_td),
+                        "ChatLuong": int(v_cl),
+                        "PhoiHop": int(v_ph),
+                    }
 
-                nhan_xet_kq = st.text_input(
-                    "Ý kiến / Ghi chú phê duyệt kết quả",
-                    value="",
-                    placeholder="Nhập nhận xét duyệt kết quả hoặc lý do trả lại...",
-                    key=f"gv_kq_comment_input_{ma_chon}",
-                ).strip()
+            nhan_xet_kq = st.text_input(
+                "Ý kiến / Ghi chú phê duyệt kết quả hoặc đánh giá",
+                value="",
+                placeholder="Nhập nhận xét đánh giá, duyệt kết quả hoặc lý do trả lại...",
+                key=f"gv_kq_comment_input_{ma_chon}",
+            ).strip()
 
+            if trang_thai_cur == "Chờ phê duyệt kết quả" and co_quyen_duyet_nc:
                 bk1, bk2 = st.columns(2)
                 if bk1.button(
                     f"✅ Phê duyệt kết quả (Bước {step_idx_cur + 1}/{tong_buoc_kq})",
@@ -3258,9 +3257,7 @@ def _render_danh_sach_va_duyet_viec(
                         df_dv_clean.loc[mask, f"TienDo_{r_tag}"] = str(td_i)
                         df_dv_clean.loc[mask, f"ChatLuong_{r_tag}"] = str(cl_i)
                         df_dv_clean.loc[mask, f"PhoiHop_{r_tag}"] = str(ph_i)
-                        score_notes.append(
-                            f"{r_tag}[TĐ={td_i}, CL={cl_i}, PH={ph_i}]"
-                        )
+                        score_notes.append(f"{r_tag}[TĐ={td_i}, CL={cl_i}, PH={ph_i}]")
                     score_txt = f" | Điểm: {', '.join(score_notes)}" if score_notes else ""
 
                     next_approver_kq = ""
@@ -3310,6 +3307,35 @@ def _render_danh_sach_va_duyet_viec(
                     df_dv_clean.loc[mask, "NoiDungXuLy"] = nhat_ky_moi
                     _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
                     st.warning(f"Đã trả lại kết quả đầu việc {ma_chon} cho chủ trì xử lý bổ sung.")
+                    st.rerun()
+            elif scores_entered and is_giam_doc:
+                if st.button(
+                    "💾 Lưu điểm đánh giá 3 tiêu chí (số nguyên)",
+                    type="primary",
+                    use_container_width=True,
+                    key=f"gv_btn_save_gd_scores_{ma_chon}",
+                ):
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    mask = df_dv_clean["MaDauViecHeThong"].astype(str) == ma_chon
+                    nhat_ky_cu = str(row_v.get("NoiDungXuLy", "") or "").strip()
+                    score_notes = []
+                    for r_tag, s_vals in scores_entered.items():
+                        td_i = int(s_vals["TienDo"])
+                        cl_i = int(s_vals["ChatLuong"])
+                        ph_i = int(s_vals["PhoiHop"])
+                        df_dv_clean.loc[mask, f"TienDo_{r_tag}"] = str(td_i)
+                        df_dv_clean.loc[mask, f"ChatLuong_{r_tag}"] = str(cl_i)
+                        df_dv_clean.loc[mask, f"PhoiHop_{r_tag}"] = str(ph_i)
+                        score_notes.append(f"{r_tag}[TĐ={td_i}, CL={cl_i}, PH={ph_i}]")
+                    score_txt = ", ".join(score_notes)
+                    dong_sc = (
+                        f"[{now_str} - {my_ten_nv}] Chấm điểm 3 tiêu chí: {score_txt}"
+                        + (f" ({nhan_xet_kq})" if nhan_xet_kq else "")
+                    )
+                    nhat_ky_moi = f"{nhat_ky_cu}\n{dong_sc}".strip() if nhat_ky_cu else dong_sc
+                    df_dv_clean.loc[mask, "NoiDungXuLy"] = nhat_ky_moi
+                    _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
+                    st.success(f"Đã lưu điểm 3 tiêu chí số nguyên ({score_txt}) cho đầu việc {ma_chon}.")
                     st.rerun()
 
 
