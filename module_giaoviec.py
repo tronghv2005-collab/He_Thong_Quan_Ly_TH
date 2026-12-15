@@ -2255,7 +2255,6 @@ def _render_danh_sach_va_duyet_viec(
             prefix_key=f"view_{ma_chon}",
         )
 
-    # Khối chỉnh sửa & gửi duyệt lại khi đầu việc bị Trả lại chỉnh sửa giao việc
     if trang_thai_cur == "Trả lại chỉnh sửa giao việc":
         co_quyen_sua_gv = (
             role_u == "ADMIN"
@@ -2845,6 +2844,105 @@ def _render_danh_sach_va_duyet_viec(
 # ==============================================================================
 # === KHỐI 5: DASHBOARD ĐIỀU HÀNH & BÁO CÁO KẾT LUẬN - GIAO VIỆC ===========
 # ==============================================================================
+def _phan_tich_han_canh_bao(han_str, ngay_tao_str="", trang_thai="", ref_dt=None):
+    """
+    Trả về: (muc_canh_bao, so_ngay_con_lai, han_dt)
+    Các mức cảnh báo:
+      - "Hoàn thành": khi TrangThaiViec == "Hoàn thành"
+      - "🟥 Đỏ đậm (Quá hạn)": so_ngay < 0
+      - "🔴 Đỏ vừa (Còn 1 ngày)": 0 <= so_ngay <= 1
+      - "🟡 Vàng (Còn 3 ngày)": 1 < so_ngay <= 3
+      - "🟢 Bình thường": so_ngay > 3 hoặc chưa có hạn hợp lệ
+    """
+    if str(trang_thai or "").strip() == "Hoàn thành":
+        return "Hoàn thành", None, None
+
+    now_dt = ref_dt or datetime.now()
+    raw_h = str(han_str or "").strip()
+    if not raw_h:
+        return "🟢 Bình thường", None, None
+
+    han_dt = None
+    fmts = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d/%m/%Y %H:%M:%S",
+        "%d/%m/%Y %H:%M",
+        "%d-%m-%Y %H:%M",
+        "%Y-%m-%d",
+        "%d/%m/%Y",
+        "%d-%m-%Y",
+    ]
+    for fmt in fmts:
+        try:
+            parsed = datetime.strptime(raw_h, fmt)
+            if fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y"):
+                parsed = parsed.replace(hour=17, minute=0, second=0)
+            han_dt = parsed
+            break
+        except ValueError:
+            continue
+
+    if han_dt is None:
+        m_rel = re.search(r"T\s*\+\s*(\d+)(?:\s+(\d{1,2}):(\d{2}))?", raw_h, re.IGNORECASE)
+        if m_rel and str(ngay_tao_str or "").strip():
+            base_dt = None
+            for b_fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y"):
+                try:
+                    base_dt = datetime.strptime(str(ngay_tao_str).strip()[:19], b_fmt)
+                    break
+                except ValueError:
+                    continue
+            if base_dt:
+                days_add = int(m_rel.group(1))
+                hh = int(m_rel.group(2)) if m_rel.group(2) else 17
+                mm = int(m_rel.group(3)) if m_rel.group(3) else 0
+                han_dt = (base_dt + pd.Timedelta(days=days_add)).replace(hour=hh, minute=mm, second=0)
+
+    if han_dt is None:
+        return "🟢 Bình thường", None, None
+
+    diff_days = (han_dt - now_dt).total_seconds() / 86400.0
+    so_ngay_round = round(diff_days, 1)
+
+    if diff_days < 0:
+        return "🟥 Đỏ đậm (Quá hạn)", so_ngay_round, han_dt
+    if diff_days <= 1.0:
+        return "🔴 Đỏ vừa (Còn 1 ngày)", so_ngay_round, han_dt
+    if diff_days <= 3.0:
+        return "🟡 Vàng (Còn 3 ngày)", so_ngay_round, han_dt
+    return "🟢 Bình thường", so_ngay_round, han_dt
+
+
+def _style_canh_bao_row(row):
+    """Tô màu trực quan cho dòng/ô cảnh báo hạn."""
+    muc = str(row.get("CanhBaoHan", "") or "")
+    has_quahan = int(row.get("DoDam_QuaHan", 0) or 0) > 0
+    has_do1n = int(row.get("DoVua_Con1Ngay", 0) or 0) > 0
+    has_vang3n = int(row.get("Vang_Con3Ngay", 0) or 0) > 0
+
+    if "Đỏ đậm" in muc or has_quahan:
+        bg = "#7F1D1D"
+        fg = "#FFFFFF"
+    elif "Đỏ vừa" in muc or has_do1n:
+        bg = "#FEE2E2"
+        fg = "#991B1B"
+    elif "Vàng" in muc or has_vang3n:
+        bg = "#FEF3C7"
+        fg = "#92400E"
+    else:
+        bg = ""
+        fg = ""
+
+    styles = []
+    for col in row.index:
+        if col in ("CanhBaoHan", "SoNgayConLai", "DoDam_QuaHan", "DoVua_Con1Ngay", "Vang_Con3Ngay") and bg:
+            styles.append(f"background-color: {bg}; color: {fg}; font-weight: 600;")
+        else:
+            styles.append("")
+    return styles
+
+
 def _render_bao_cao_dashboard_giaoviec(
     df_kl,
     df_dv,
@@ -2917,83 +3015,197 @@ def _render_bao_cao_dashboard_giaoviec(
         st.warning("Không có bản ghi nào khớp điều kiện lọc hiện tại.")
         return
 
-    tong_dv = len(df_bc)
-    cho_duyet_gv = int((df_bc["TrangThaiViec"] == "Chờ phê duyệt giao việc").sum())
-    dang_th = int(df_bc["TrangThaiViec"].isin(["Đã giao (Chờ thực hiện)", "Đang xử lý"]).sum())
-    cho_duyet_kq = int((df_bc["TrangThaiViec"] == "Chờ phê duyệt kết quả").sum())
-    hoan_thanh = int((df_bc["TrangThaiViec"] == "Hoàn thành").sum())
-    tra_lai = int(df_bc["TrangThaiViec"].isin(["Trả lại chỉnh sửa giao việc", "Trả lại kết quả"]).sum())
+    now_ref = datetime.now()
+    parsed_cb = df_bc.apply(
+        lambda r: _phan_tich_han_canh_bao(
+            r.get("HanHoanThanh", ""),
+            r.get("NgayTao", ""),
+            r.get("TrangThaiViec", ""),
+            ref_dt=now_ref,
+        ),
+        axis=1,
+    )
+    df_bc["CanhBaoHan"] = [x[0] for x in parsed_cb]
+    df_bc["SoNgayConLai"] = [x[1] for x in parsed_cb]
 
-    k1, k2, k3, k4, k5, k6 = st.columns(6)
-    k1.metric("Tổng đầu việc", f"{tong_dv:,}")
-    k2.metric("Chờ duyệt giao", f"{cho_duyet_gv:,}")
-    k3.metric("Đang thực hiện", f"{dang_th:,}")
-    k4.metric("Chờ duyệt KQ", f"{cho_duyet_kq:,}")
-    k5.metric("Hoàn thành", f"{hoan_thanh:,}")
-    k6.metric("Trả lại", f"{tra_lai:,}")
+    df_bc["_TT_CHODUYET_GV"] = (df_bc["TrangThaiViec"] == "Chờ phê duyệt giao việc").astype(int)
+    df_bc["_TT_DANG_XULY"] = df_bc["TrangThaiViec"].isin(["Đã giao (Chờ thực hiện)", "Đang xử lý"]).astype(int)
+    df_bc["_TT_CHODUYET_HT"] = (df_bc["TrangThaiViec"] == "Chờ phê duyệt kết quả").astype(int)
+    df_bc["_TT_HOAN_THANH"] = (df_bc["TrangThaiViec"] == "Hoàn thành").astype(int)
+    df_bc["_TT_TRA_LAI"] = df_bc["TrangThaiViec"].isin(
+        ["Trả lại chỉnh sửa giao việc", "Trả lại kết quả"]
+    ).astype(int)
+
+    df_bc["_CB_VANG_3N"] = (df_bc["CanhBaoHan"] == "🟡 Vàng (Còn 3 ngày)").astype(int)
+    df_bc["_CB_DO_1N"] = (df_bc["CanhBaoHan"] == "🔴 Đỏ vừa (Còn 1 ngày)").astype(int)
+    df_bc["_CB_QUAHAN"] = (df_bc["CanhBaoHan"] == "🟥 Đỏ đậm (Quá hạn)").astype(int)
+
+    st.markdown("##### 📌 Tổng quan trạng thái xử lý & phê duyệt")
+    s1, s2, s3, s4, s5 = st.columns(5)
+    s1.metric("Chờ duyệt giao việc", f"{int(df_bc['_TT_CHODUYET_GV'].sum()):,}")
+    s2.metric("Đang xử lý", f"{int(df_bc['_TT_DANG_XULY'].sum()):,}")
+    s3.metric("Đang chờ duyệt hoàn thành", f"{int(df_bc['_TT_CHODUYET_HT'].sum()):,}")
+    s4.metric("Hoàn thành", f"{int(df_bc['_TT_HOAN_THANH'].sum()):,}")
+    s5.metric("Trả lại chỉnh sửa", f"{int(df_bc['_TT_TRA_LAI'].sum()):,}")
+
+    st.markdown("##### 🚨 Cảnh báo hạn hoàn thành (chỉ tính đầu việc chưa hoàn thành)")
+    a1, a2, a3 = st.columns(3)
+    a1.metric("🟡 Vàng — Còn 3 ngày", f"{int(df_bc['_CB_VANG_3N'].sum()):,}")
+    a2.metric("🔴 Đỏ vừa — Còn 1 ngày", f"{int(df_bc['_CB_DO_1N'].sum()):,}")
+    a3.metric("🟥 Đỏ đậm — Quá hạn", f"{int(df_bc['_CB_QUAHAN'].sum()):,}")
+
+    loc_canh_bao = st.selectbox(
+        "Lọc nhanh theo mức cảnh báo hạn:",
+        [
+            "Tất cả mức cảnh báo",
+            "🟥 Đỏ đậm (Quá hạn)",
+            "🔴 Đỏ vừa (Còn 1 ngày)",
+            "🟡 Vàng (Còn 3 ngày)",
+            "🟢 Bình thường",
+        ],
+        key="bc_gv_loc_canh_bao",
+    )
+    if loc_canh_bao != "Tất cả mức cảnh báo":
+        df_bc = df_bc[df_bc["CanhBaoHan"] == loc_canh_bao].copy()
+        if df_bc.empty:
+            st.warning(f"Không có đầu việc nào thuộc mức **{loc_canh_bao}**.")
+            return
 
     st.markdown("---")
 
-    c_left, c_right = st.columns([1.1, 1.1], gap="large")
+    st.markdown("##### 🏢 Tổng hợp trạng thái & cảnh báo hạn theo Phòng / HUB")
+    df_grp_phong = (
+        df_bc.groupby("PhongNhan", dropna=False)
+        .agg(
+            ChoDuyetGiaoViec=("_TT_CHODUYET_GV", "sum"),
+            DangXuLy=("_TT_DANG_XULY", "sum"),
+            ChoDuyetHoanThanh=("_TT_CHODUYET_HT", "sum"),
+            HoanThanh=("_TT_HOAN_THANH", "sum"),
+            Vang_Con3Ngay=("_CB_VANG_3N", "sum"),
+            DoVua_Con1Ngay=("_CB_DO_1N", "sum"),
+            DoDam_QuaHan=("_CB_QUAHAN", "sum"),
+            TongViec=("MaDauViecHeThong", "count"),
+        )
+        .reset_index()
+    )
+    df_grp_phong["Phòng / HUB"] = df_grp_phong["PhongNhan"].apply(
+        lambda p: phong_labels.get(p, p) if p else "Chưa gán đơn vị"
+    )
+    df_grp_phong["% Hoàn thành"] = df_grp_phong.apply(
+        lambda r: round((r["HoanThanh"] / r["TongViec"]) * 100, 1) if r["TongViec"] else 0.0,
+        axis=1,
+    )
+    df_grp_phong = df_grp_phong.sort_values(
+        ["DoDam_QuaHan", "DoVua_Con1Ngay", "Vang_Con3Ngay", "ChoDuyetHoanThanh", "DangXuLy"],
+        ascending=[False, False, False, False, False],
+    )
+    cols_grp_phong = [
+        "Phòng / HUB",
+        "ChoDuyetGiaoViec",
+        "DangXuLy",
+        "ChoDuyetHoanThanh",
+        "HoanThanh",
+        "Vang_Con3Ngay",
+        "DoVua_Con1Ngay",
+        "DoDam_QuaHan",
+        "TongViec",
+        "% Hoàn thành",
+    ]
+    st.dataframe(
+        df_grp_phong[cols_grp_phong].style.apply(_style_canh_bao_row, axis=1),
+        use_container_width=True,
+        hide_index=True,
+    )
 
-    with c_left:
-        st.markdown("##### Tổng hợp theo Phòng / HUB")
-        df_grp_phong = (
-            df_bc.groupby("PhongNhan", dropna=False)
+    st.markdown("---")
+
+    st.markdown("##### 👤 Tổng hợp trạng thái & cảnh báo hạn theo Cán bộ")
+    tab_cb_chutri, tab_cb_duyet = st.tabs([
+        "Theo Cán bộ chủ trì",
+        "Theo Người duyệt hiện tại",
+    ])
+
+    with tab_cb_chutri:
+        df_cb_ct = (
+            df_bc.groupby("MaNV_ChuTri", dropna=False)
             .agg(
+                ChoDuyetGiaoViec=("_TT_CHODUYET_GV", "sum"),
+                DangXuLy=("_TT_DANG_XULY", "sum"),
+                ChoDuyetHoanThanh=("_TT_CHODUYET_HT", "sum"),
+                HoanThanh=("_TT_HOAN_THANH", "sum"),
+                Vang_Con3Ngay=("_CB_VANG_3N", "sum"),
+                DoVua_Con1Ngay=("_CB_DO_1N", "sum"),
+                DoDam_QuaHan=("_CB_QUAHAN", "sum"),
                 TongViec=("MaDauViecHeThong", "count"),
-                HoanThanh=("TrangThaiViec", lambda s: int((s == "Hoàn thành").sum())),
-                DangXuLy=("TrangThaiViec", lambda s: int(s.isin(["Đã giao (Chờ thực hiện)", "Đang xử lý"]).sum())),
-                ChoDuyet=("TrangThaiViec", lambda s: int(s.isin(["Chờ phê duyệt giao việc", "Chờ phê duyệt kết quả"]).sum())),
             )
             .reset_index()
         )
-        df_grp_phong["TenDonVi"] = df_grp_phong["PhongNhan"].apply(
-            lambda p: phong_labels.get(p, p) if p else "Chưa gán đơn vị"
+        df_cb_ct["Cán bộ chủ trì"] = df_cb_ct["MaNV_ChuTri"].apply(
+            lambda m: _ma_sang_ten_hien_thi(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) or m or "Chưa gán"
         )
-        df_grp_phong["TyLeHoanThanh_%"] = df_grp_phong.apply(
-            lambda r: round((r["HoanThanh"] / r["TongViec"]) * 100, 1) if r["TongViec"] else 0.0,
-            axis=1,
+        df_cb_ct = df_cb_ct.sort_values(
+            ["DoDam_QuaHan", "DoVua_Con1Ngay", "Vang_Con3Ngay", "ChoDuyetHoanThanh", "DangXuLy"],
+            ascending=[False, False, False, False, False],
         )
-        st.bar_chart(df_grp_phong.set_index("TenDonVi")[["HoanThanh", "DangXuLy", "ChoDuyet"]])
+        cols_cb_ct = [
+            "Cán bộ chủ trì",
+            "ChoDuyetGiaoViec",
+            "DangXuLy",
+            "ChoDuyetHoanThanh",
+            "HoanThanh",
+            "Vang_Con3Ngay",
+            "DoVua_Con1Ngay",
+            "DoDam_QuaHan",
+            "TongViec",
+        ]
         st.dataframe(
-            df_grp_phong[["TenDonVi", "TongViec", "HoanThanh", "DangXuLy", "ChoDuyet", "TyLeHoanThanh_%"]],
+            df_cb_ct[cols_cb_ct].style.apply(_style_canh_bao_row, axis=1),
             use_container_width=True,
             hide_index=True,
         )
 
-    with c_right:
-        st.markdown("##### Tổng hợp theo Trạng thái & Người duyệt hiện tại")
-        df_grp_tt = (
-            df_bc.groupby("TrangThaiViec", dropna=False)["MaDauViecHeThong"]
-            .count()
-            .reset_index(name="SoLuong")
-            .sort_values("SoLuong", ascending=False)
-        )
-        st.bar_chart(df_grp_tt.set_index("TrangThaiViec")["SoLuong"])
-
-        df_pending = df_bc[df_bc["NguoiDuyetHienTai"].astype(str).str.strip() != ""].copy()
-        if not df_pending.empty:
-            df_grp_duyet = (
-                df_pending.groupby(["NguoiDuyetHienTai", "TrangThaiViec"], dropna=False)["MaDauViecHeThong"]
-                .count()
-                .reset_index(name="DangChoDuyet")
+    with tab_cb_duyet:
+        df_pending_nv = df_bc[df_bc["NguoiDuyetHienTai"].astype(str).str.strip() != ""].copy()
+        if df_pending_nv.empty:
+            st.info("Hiện không có đầu việc nào đang chờ người duyệt hiện tại.")
+        else:
+            df_cb_nd = (
+                df_pending_nv.groupby("NguoiDuyetHienTai", dropna=False)
+                .agg(
+                    ChoDuyetGiaoViec=("_TT_CHODUYET_GV", "sum"),
+                    DangChoDuyetHoanThanh=("_TT_CHODUYET_HT", "sum"),
+                    Vang_Con3Ngay=("_CB_VANG_3N", "sum"),
+                    DoVua_Con1Ngay=("_CB_DO_1N", "sum"),
+                    DoDam_QuaHan=("_CB_QUAHAN", "sum"),
+                    TongChoDuyet=("MaDauViecHeThong", "count"),
+                )
+                .reset_index()
             )
-            df_grp_duyet["NguoiDuyet"] = df_grp_duyet["NguoiDuyetHienTai"].apply(
-                lambda m: _ma_sang_ten_hien_thi(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels)
+            df_cb_nd["Người duyệt hiện tại"] = df_cb_nd["NguoiDuyetHienTai"].apply(
+                lambda m: _ma_sang_ten_hien_thi(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) or m
             )
-            st.caption("Danh sách đầu việc đang chờ phê duyệt theo từng nấc:")
+            df_cb_nd = df_cb_nd.sort_values(
+                ["DoDam_QuaHan", "DoVua_Con1Ngay", "Vang_Con3Ngay", "TongChoDuyet"],
+                ascending=[False, False, False, False],
+            )
+            cols_cb_nd = [
+                "Người duyệt hiện tại",
+                "ChoDuyetGiaoViec",
+                "DangChoDuyetHoanThanh",
+                "Vang_Con3Ngay",
+                "DoVua_Con1Ngay",
+                "DoDam_QuaHan",
+                "TongChoDuyet",
+            ]
             st.dataframe(
-                df_grp_duyet[["NguoiDuyet", "TrangThaiViec", "DangChoDuyet"]],
+                df_cb_nd[cols_cb_nd].style.apply(_style_canh_bao_row, axis=1),
                 use_container_width=True,
                 hide_index=True,
             )
-        else:
-            st.info("Hiện không có đầu việc nào đang chờ người duyệt nấc kế tiếp.")
 
     st.markdown("---")
 
-    st.markdown("##### Bảng báo cáo chi tiết đầu việc")
+    st.markdown("##### 📋 Bảng báo cáo chi tiết đầu việc")
     cols_show = [
         "MaDauViecHeThong",
         "MaKetLuan",
@@ -3002,6 +3214,8 @@ def _render_bao_cao_dashboard_giaoviec(
         "MaNV_ChuTri",
         "NguoiDuyetHienTai",
         "HanHoanThanh",
+        "SoNgayConLai",
+        "CanhBaoHan",
         "TrangThaiViec",
         "NguoiDuyetGiaoViec",
         "NguoiDuyetKetQua",
@@ -3014,12 +3228,19 @@ def _render_bao_cao_dashboard_giaoviec(
                 lambda v: _ma_sang_ten_hien_thi(v, df_cb_gv=df_cb_gv, nv_labels=nv_labels)
             )
 
-    st.dataframe(df_detail_disp, use_container_width=True, hide_index=True)
+    st.dataframe(
+        df_detail_disp.style.apply(_style_canh_bao_row, axis=1),
+        use_container_width=True,
+        hide_index=True,
+    )
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df_grp_phong[["TenDonVi", "TongViec", "HoanThanh", "DangXuLy", "ChoDuyet", "TyLeHoanThanh_%"]].to_excel(
+        df_grp_phong[cols_grp_phong].to_excel(
             writer, sheet_name="TongHop_DonVi", index=False
+        )
+        df_cb_ct[cols_cb_ct].to_excel(
+            writer, sheet_name="TongHop_CanBo", index=False
         )
         df_detail_disp.to_excel(writer, sheet_name="ChiTiet_DauViec", index=False)
         if df_kl_c is not None and not df_kl_c.empty:
