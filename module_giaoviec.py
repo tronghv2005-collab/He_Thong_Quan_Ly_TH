@@ -18,6 +18,39 @@ _WHY_DEFAULT_LINES = ["- ", "- ", "- "]
 _WHERE_DEFAULT_LINES = ["- ", "- ", "- "]
 _HOW_DEFAULT_LINES = ["- ", "- ", "- ", "- ", "- ", "- "]
 
+CAP_DO_DINH_GIA_MAC_DINH = {
+    "Cấp 1 - Cơ bản": 10.0,
+    "Cấp 2 - Trung bình": 20.0,
+    "Cấp 3 - Phức tạp / Trọng tâm": 35.0,
+    "Cấp 4 - Đặc biệt / Đột xuất lớn": 50.0,
+}
+
+_DV_EXTENDED_COLS = [
+    # Hủy bỏ giao việc
+    "TrangThaiHuy",
+    "LyDoHuy",
+    "NgayHuy",
+    "NguoiHuy",
+    # Gia hạn hoàn thành
+    "HanGoc",
+    "SoLanGiaHan",
+    "LyDoGiaHan",
+    "TrangThaiGiaHan",
+    # Định giá công việc (Cấp độ + Số điểm)
+    "CapDoDinhGia",
+    "DiemDinhGia",
+    # Đánh giá 3 tiêu chí (Tiến độ / Chất lượng / Phối hợp) theo TP / PGĐPT / GĐ
+    "TienDo_TP",
+    "TienDo_PGD",
+    "TienDo_GD",
+    "ChatLuong_TP",
+    "ChatLuong_PGD",
+    "ChatLuong_GD",
+    "PhoiHop_TP",
+    "PhoiHop_PGD",
+    "PhoiHop_GD",
+]
+
 _DV_TEXT_COLS = [
     "MaDauViecHeThong", "MaKetLuan", "MaDanhMucChuan", "NguonTao", "KieuGiao",
     "TieuDeViec", "What_Chuan", "What_CuTheHoa", "Why_Chuan", "Why_CuTheHoa",
@@ -28,7 +61,7 @@ _DV_TEXT_COLS = [
     "NoiDungXuLy", "KetQuaThucHien", "FileDinhKemKetQua",
     "NguoiTrinhKetQua", "ThoiGianTrinhKetQua",
     "NguoiDuyetKetQua", "ThoiGianDuyetKetQua", "NgayTao",
-]
+] + _DV_EXTENDED_COLS
 
 _KL_TEXT_COLS = [
     "MaKetLuan", "SoHieu", "NgayHop", "TieuDe", "ChuTri", "NguoiGiaoViec",
@@ -40,6 +73,7 @@ _MANV_CODE_COLS = {
     "MaNV_ChuTri", "DS_PhoiHop", "DS_TheoDoi",
     "ChuoiPheDuyetDichDanh", "NguoiDuyetHienTai", "NguoiDuyetGiaoViec",
     "NguoiTrinhKetQua", "NguoiDuyetKetQua", "NguoiGiaoViec", "ChuTri",
+    "NguoiHuy",
 }
 
 _GENERAL_CODE_COLS = {
@@ -304,6 +338,7 @@ def _chuan_hoa_canbo_4cot(df_cb, df_phonghub=None):
         ma_to_ten = dict(zip(df_phonghub["Maphonghub"].str.upper(), df_phonghub["Tenphonghub"]))
         ten_to_ma = dict(zip(df_phonghub["Tenphonghub"].str.upper(), df_phonghub["Maphonghub"]))
         ma_to_pgd = dict(zip(df_phonghub["Maphonghub"].str.upper(), df_phonghub["PGĐPT"]))
+        ten_to_pgd = dict(zip(df_phonghub["Tenphonghub"].str.upper(), df_phonghub["PGĐPT"]))
 
         def _resolve_ma_phong(r):
             mph = _strip_dot_zero_text(r.get("Maphonghub", ""))
@@ -328,7 +363,8 @@ def _chuan_hoa_canbo_4cot(df_cb, df_phonghub=None):
             if cur_pgd:
                 return cur_pgd
             mph = str(r.get("_MA_PHONG", "") or "").strip().upper()
-            return _strip_dot_zero_text(ma_to_pgd.get(mph, ""))
+            tph = str(r.get("_TEN_PHONG", "") or "").strip().upper()
+            return _strip_dot_zero_text(ma_to_pgd.get(mph, "") or ten_to_pgd.get(tph, ""))
 
         out["_MA_PHONG"] = out.apply(_resolve_ma_phong, axis=1)
         out["_TEN_PHONG"] = out.apply(_resolve_ten_phong, axis=1)
@@ -390,6 +426,74 @@ def _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, ma_phong_chon):
                 tp_list.append(nv_c)
 
     return tp_list, pgd_list, ten_phong
+
+
+def _xac_dinh_phong_cua_canbo(ma_nv_chu_tri, phong_nhan_fallback="", df_cb_gv=None):
+    """Xác định mã/tên phòng của cán bộ chủ trì từ Thamso_canbo (ưu tiên PHONG / _MA_PHONG của cán bộ)."""
+    ma_ct = _norm_manv_id(ma_nv_chu_tri)
+    if ma_ct and df_cb_gv is not None and not df_cb_gv.empty:
+        m_cb = df_cb_gv[df_cb_gv["_MA_NV"].astype(str).str.strip().str.upper() == ma_ct]
+        if not m_cb.empty:
+            r_cb = m_cb.iloc[0]
+            for cand in [
+                r_cb.get("_MA_PHONG", ""),
+                r_cb.get("PHONG", ""),
+                r_cb.get("Maphonghub", ""),
+                r_cb.get("DonVi", ""),
+            ]:
+                c_val = _strip_dot_zero_text(cand)
+                if c_val:
+                    return c_val
+    return _strip_dot_zero_text(phong_nhan_fallback)
+
+
+def _xac_dinh_nhom_cham_3_tieuchi(row_dv, df_cb_gv=None, df_phonghub=None):
+    """
+    Xác định các mã cán bộ thuộc 3 nhóm chấm 3 tiêu chí (Tiến độ / Chất lượng / Phối hợp):
+    - TP: lấy từ thamso_phonghub theo phòng của cán bộ tại Thamso_canbo
+    - PGĐPT: lấy từ thamso_phonghub theo phòng của cán bộ tại Thamso_canbo (bổ sung PGĐ PT trên Thamso_canbo nếu có)
+    - GĐ: lấy cán bộ cấp bậc Giám đốc từ Thamso_canbo
+    Trả về dict: {"TP": [ma_nv...], "PGD": [ma_nv...], "GD": [ma_nv...], "phong_canbo": str}
+    """
+    chu_tri_code = _norm_manv_id(row_dv.get("MaNV_ChuTri", ""))
+    phong_cb = _xac_dinh_phong_cua_canbo(
+        chu_tri_code,
+        phong_nhan_fallback=row_dv.get("PhongNhan", ""),
+        df_cb_gv=df_cb_gv,
+    )
+    tp_ph, pgd_ph, _ = _lay_lanh_dao_theo_phonghub(df_phonghub, df_cb_gv, phong_cb)
+
+    tp_set = [_norm_manv_id(x) for x in tp_ph if _norm_manv_id(x)]
+    pgd_set = [_norm_manv_id(x) for x in pgd_ph if _norm_manv_id(x)]
+
+    if chu_tri_code and df_cb_gv is not None and not df_cb_gv.empty:
+        m_cb = df_cb_gv[df_cb_gv["_MA_NV"].astype(str).str.strip().str.upper() == chu_tri_code]
+        if not m_cb.empty:
+            for m_p in _extract_manv_list(m_cb.iloc[0].get("PGĐ PT", "")):
+                if m_p and m_p not in pgd_set:
+                    pgd_set.append(m_p)
+
+    gd_set = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["GIÁM ĐỐC", "GIAM DOC", "GĐ", "GD"])
+
+    return {
+        "TP": list(dict.fromkeys(tp_set)),
+        "PGD": list(dict.fromkeys(pgd_set)),
+        "GD": list(dict.fromkeys(gd_set)),
+        "phong_canbo": phong_cb,
+    }
+
+
+def _lay_vai_tro_cham_diem_cua_user(row_dv, target_manv, current_user="", df_cb_gv=None, df_phonghub=None):
+    """Trả về danh sách các vai trò ('TP', 'PGD', 'GD') mà người dùng hiện tại được phép chấm 3 tiêu chí."""
+    ma_u = _lay_ma_nv_nguoi_dung(target_manv, current_user, df_cb_gv=df_cb_gv)
+    if not ma_u:
+        return []
+    groups = _xac_dinh_nhom_cham_3_tieuchi(row_dv, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub)
+    allowed = []
+    for r_tag in ("TP", "PGD", "GD"):
+        if ma_u in groups.get(r_tag, []):
+            allowed.append(r_tag)
+    return allowed
 
 
 def _goi_y_theo_doi_4cot(df_cb_gv, ma_nv_chu_tri, ma_phong_chon="", df_phonghub=None):
@@ -681,6 +785,12 @@ def _xac_dinh_vai_tro_tren_dau_viec(row_dv, target_manv, current_role="", df_cb_
     if in_chain or any(_khop_manv_o(val, ma_nv) for val in duyet_fields):
         vai_tro.append("Nhiệm vụ Phê duyệt")
 
+    scoring_roles = _lay_vai_tro_cham_diem_cua_user(
+        row_dv, ma_nv, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+    )
+    if scoring_roles and "Nhiệm vụ Phê duyệt" not in vai_tro:
+        vai_tro.append("Nhiệm vụ Phê duyệt")
+
     if _khop_manv_o(row_dv.get("DS_TheoDoi", ""), ma_nv):
         vai_tro.append("Theo dõi")
 
@@ -730,7 +840,13 @@ def _co_quyen_phe_duyet_hien_tai(row_v, target_manv, current_role="", df_cb_gv=N
     _, cur_approver_id, _ = _xac_dinh_nguoi_duyet_buoc_hien_tai(
         row_v, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
     )
-    return bool(cur_approver_id and _norm_manv_id(cur_approver_id) == ma_nv)
+    if cur_approver_id and _norm_manv_id(cur_approver_id) == ma_nv:
+        return True
+    # Cho phép người thuộc nhóm chấm điểm TP / PGĐPT / GĐ tham gia phê duyệt kết quả khi đang chờ duyệt kết quả
+    if str(row_v.get("TrangThaiViec", "") or "").strip() == "Chờ phê duyệt kết quả":
+        if _lay_vai_tro_cham_diem_cua_user(row_v, ma_nv, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub):
+            return True
+    return False
 
 
 def _luu_danh_sach_file_dinh_kem(base_dir, ma_dv, uploaded_files, existing_paths_str=""):
@@ -859,7 +975,7 @@ def _write_sheet_df(spreadsheet, sheet_name, df, text_cols):
         ws = spreadsheet.add_worksheet(
             title=sheet_name,
             rows=max(len(df_clean) + 50, 200),
-            cols=max(len(text_cols) + 5, 38),
+            cols=max(len(text_cols) + 5, 58),
         )
 
     headers = list(text_cols)
@@ -876,7 +992,7 @@ def _write_sheet_df(spreadsheet, sheet_name, df, text_cols):
         rows_out.append(row_vals)
 
     needed_rows = max(len(rows_out) + 20, 100)
-    needed_cols = max(len(headers) + 2, 36)
+    needed_cols = max(len(headers) + 2, 56)
     if ws.row_count < needed_rows:
         ws.resize(rows=needed_rows)
     if ws.col_count < needed_cols:
@@ -1364,7 +1480,7 @@ def _render_che_do_soan_ket_luan(
 
 
 # ==============================================================================
-# === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (3 LOẠI NGUỒN & KHỐI WHAT/WHY/WHERE/HOW) ===
+# === KHỐI 3: CHẾ ĐỘ 2 - GIAO VIỆC (3 LOẠI NGUỒN, ĐỊNH GIÁ & 5W1H) =========
 # ==============================================================================
 def _set_gv_form_values(
     selected_stt=1,
@@ -1379,7 +1495,15 @@ def _set_gv_form_values(
     phong_nhan=None,
     ma_dm_chuan="",
     nguon_tao="",
+    cap_do_dinh_gia="Cấp 2 - Trung bình",
+    diem_dinh_gia=None,
 ):
+    cap_do_clean = cap_do_dinh_gia if cap_do_dinh_gia in CAP_DO_DINH_GIA_MAC_DINH else "Cấp 2 - Trung bình"
+    diem_val = float(
+        CAP_DO_DINH_GIA_MAC_DINH.get(cap_do_clean, 20.0)
+        if diem_dinh_gia is None
+        else diem_dinh_gia
+    )
     st.session_state["gv_pending_form_values"] = {
         "gv_selected_stt": int(selected_stt),
         "gv_td_chot": str(tieu_de or "")[:160],
@@ -1391,6 +1515,8 @@ def _set_gv_form_values(
         "gv_nguoi_dv_goi_y": _strip_dot_zero_text(nguoi_dv_hint),
         "gv_ma_dm_chuan": _strip_dot_zero_text(ma_dm_chuan),
         "gv_nguon_tao": str(nguon_tao or ""),
+        "gv_cap_do_dinh_gia": cap_do_clean,
+        "gv_diem_dinh_gia": diem_val,
     }
     if chu_tri_viec is not None:
         st.session_state["gv_pending_form_values"]["gv_chutri_viec"] = _norm_manv_id(chu_tri_viec)
@@ -1409,6 +1535,8 @@ def _apply_pending_gv_form_values(nv_opts, phong_opts):
     st.session_state.setdefault("gv_nguoi_dv_goi_y", "")
     st.session_state.setdefault("gv_ma_dm_chuan", "")
     st.session_state.setdefault("gv_nguon_tao", "")
+    st.session_state.setdefault("gv_cap_do_dinh_gia", "Cấp 2 - Trung bình")
+    st.session_state.setdefault("gv_diem_dinh_gia", 20.0)
 
     if nv_opts and st.session_state.get("gv_chutri_viec") not in nv_opts:
         st.session_state["gv_chutri_viec"] = nv_opts[0]
@@ -1488,6 +1616,8 @@ def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
         phong_nhan=matched_phong,
         ma_dm_chuan="",
         nguon_tao=f"1 - Từ kết luận {ma_kl} — STT {stt}",
+        cap_do_dinh_gia="Cấp 2 - Trung bình",
+        diem_dinh_gia=20.0,
     )
 
 
@@ -1510,6 +1640,8 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts):
     han_raw = str(row_dm.get("HanHoanThanh") or row_dm.get("ThoiHan") or row_dm.get("TanSuat") or "T+1 17:00").strip()
     phong_raw = _strip_dot_zero_text(row_dm.get("PhongNhan") or row_dm.get("Phong") or row_dm.get("DonVi") or "")
     nv_raw = _norm_manv_id(row_dm.get("MaNV_ChuTri") or row_dm.get("ChuTri") or "")
+    cap_do_raw = str(row_dm.get("CapDoDinhGia") or "").strip() or "Cấp 2 - Trung bình"
+    diem_raw = row_dm.get("DiemDinhGia")
 
     if df_pc is not None and not df_pc.empty and "MaDanhMucChuan" in df_pc.columns:
         pc_match = df_pc[df_pc["MaDanhMucChuan"].apply(_strip_dot_zero_text) == ma_dm]
@@ -1549,6 +1681,10 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts):
 
     matched_nv = nv_raw if nv_raw in nv_opts else None
     matched_phong = phong_raw if phong_raw in phong_opts else None
+    try:
+        diem_val = float(diem_raw) if diem_raw not in (None, "") and str(diem_raw).strip() != "" else None
+    except ValueError:
+        diem_val = None
 
     _set_gv_form_values(
         selected_stt=1,
@@ -1563,6 +1699,8 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts):
         phong_nhan=matched_phong,
         ma_dm_chuan=ma_dm,
         nguon_tao=f"2 - Công việc thường xuyên ({ma_dm})",
+        cap_do_dinh_gia=cap_do_raw,
+        diem_dinh_gia=diem_val,
     )
 
 
@@ -1580,6 +1718,8 @@ def _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts):
         phong_nhan=phong_opts[0] if phong_opts else None,
         ma_dm_chuan="",
         nguon_tao="3 - Nhập mới công việc phát sinh",
+        cap_do_dinh_gia="Cấp 2 - Trung bình",
+        diem_dinh_gia=20.0,
     )
 
 
@@ -1784,6 +1924,7 @@ def _render_che_do_giao_viec(
                 "Xem nhanh nội dung đang soạn",
                 value=(
                     f"Tên đầu việc: {st.session_state.get('gv_td_chot', '') or '—'}\n"
+                    f"Cấp độ & Điểm định giá: {st.session_state.get('gv_cap_do_dinh_gia', '')} ({st.session_state.get('gv_diem_dinh_gia', 20.0)} điểm)\n"
                     f"Hạn hoàn thành: {st.session_state.get('gv_han', '') or '—'}\n\n"
                     f"[What - 4 ý]\n{st.session_state.get('gv_what_edit', '')}\n\n"
                     f"[Why - 3 ý]\n{st.session_state.get('gv_why_edit', '')}\n\n"
@@ -1802,6 +1943,32 @@ def _render_che_do_giao_viec(
             st.info(f"📌 Ghi chú nguồn: **{st.session_state['gv_nguoi_dv_goi_y']}** | **Hạn:** `{st.session_state.get('gv_han', '')}`")
 
         tieu_de_viec = st.text_input("Tên đầu việc giao", key="gv_td_chot")
+
+        st.markdown("**Định giá công việc theo Cấp độ & Điểm (`CapDoDinhGia`, `DiemDinhGia`):**")
+        dg1, dg2 = st.columns(2)
+        cap_do_opts = list(CAP_DO_DINH_GIA_MAC_DINH.keys())
+        cap_do_cur = st.session_state.get("gv_cap_do_dinh_gia", "Cấp 2 - Trung bình")
+        if cap_do_cur not in cap_do_opts:
+            cap_do_cur = "Cấp 2 - Trung bình"
+            st.session_state["gv_cap_do_dinh_gia"] = cap_do_cur
+
+        def _on_change_cap_do_gv():
+            cd_new = st.session_state.get("gv_cap_do_dinh_gia", "Cấp 2 - Trung bình")
+            st.session_state["gv_diem_dinh_gia"] = float(CAP_DO_DINH_GIA_MAC_DINH.get(cd_new, 20.0))
+
+        cap_do_chon = dg1.selectbox(
+            "Cấp độ định giá (`CapDoDinhGia`)",
+            options=cap_do_opts,
+            key="gv_cap_do_dinh_gia",
+            on_change=_on_change_cap_do_gv,
+        )
+        diem_chon = dg2.number_input(
+            "Điểm định giá (`DiemDinhGia`)",
+            min_value=0.0,
+            max_value=1000.0,
+            step=1.0,
+            key="gv_diem_dinh_gia",
+        )
 
         st.caption("Mỗi dòng bắt đầu bằng `- ` (xuống dòng bình thường bằng `Enter`): **What (4 ý)**, **Why (3 ý)**, **Where (3 ý)**, **How (6 ý)**.")
         what_chuan = st.text_area("What (4 ý — Nội dung / Đầu ra cần đạt)", height=115, key="gv_what_edit")
@@ -1968,6 +2135,7 @@ def _render_che_do_giao_viec(
                             theo_doi_final.append(m_ld_c)
 
                 nguoi_duyet_dau_c = _norm_manv_id(nguoi_duyet_dau)
+                han_clean = han_hoan_thanh.strip()
                 new_dv_row = {
                     "MaDauViecHeThong": f"DV-{datetime.now().strftime('%y%m%d')}-{uuid.uuid4().hex[:4].upper()}",
                     "MaKetLuan": _strip_dot_zero_text(ma_kl_cur),
@@ -1991,11 +2159,11 @@ def _render_che_do_giao_viec(
                     "KieuPheDuyet": "Trình thẳng" if is_straight else "Trình theo chuỗi",
                     "ChuoiPheDuyetDichDanh": chuoi_str,
                     "NguoiDuyetHienTai": "" if duyet_ngay else nguoi_duyet_dau_c,
-                    "HanHoanThanh": han_hoan_thanh.strip(),
+                    "HanHoanThanh": han_clean,
                     "TrangThaiViec": "Đã giao (Chờ thực hiện)" if duyet_ngay else "Chờ phê duyệt giao việc",
                     "NguoiDuyetGiaoViec": nguoi_duyet_dau_c if duyet_ngay else "",
                     "ThoiGianDuyetGiaoViec": now_str if duyet_ngay else "",
-                    "NoiDungXuLy": "",
+                    "NoiDungXuLy": f"[{now_str}] Giao việc ({cap_do_chon}, {float(diem_chon)} điểm), Hạn gốc: {han_clean}",
                     "KetQuaThucHien": "",
                     "FileDinhKemKetQua": "",
                     "NguoiTrinhKetQua": "",
@@ -2003,6 +2171,26 @@ def _render_che_do_giao_viec(
                     "NguoiDuyetKetQua": "",
                     "ThoiGianDuyetKetQua": "",
                     "NgayTao": now_str,
+                    # Hủy & Gia hạn & Định giá & 3 tiêu chí
+                    "TrangThaiHuy": "Không",
+                    "LyDoHuy": "",
+                    "NgayHuy": "",
+                    "NguoiHuy": "",
+                    "HanGoc": han_clean,
+                    "SoLanGiaHan": "0",
+                    "LyDoGiaHan": "",
+                    "TrangThaiGiaHan": "",
+                    "CapDoDinhGia": cap_do_chon,
+                    "DiemDinhGia": str(float(diem_chon)),
+                    "TienDo_TP": "",
+                    "TienDo_PGD": "",
+                    "TienDo_GD": "",
+                    "ChatLuong_TP": "",
+                    "ChatLuong_PGD": "",
+                    "ChatLuong_GD": "",
+                    "PhoiHop_TP": "",
+                    "PhoiHop_PGD": "",
+                    "PhoiHop_GD": "",
                 }
 
                 df_dv_updated = pd.concat(
@@ -2027,12 +2215,14 @@ def _render_che_do_giao_viec(
                     st.session_state["gv_mode2_saved_msg"] = f"❌ Không ghi được file `{saved_p}`: {save_meta.get('error', '')}"
                 elif save_meta.get("gs_ok"):
                     st.session_state["gv_mode2_saved_msg"] = (
-                        f"✅ Đã lưu giao việc (`{new_dv_row['MaDauViecHeThong']}`) vào `{saved_p}` & **Google Sheets** -> chuyển tới **{nguoi_duyet_ten}**."
+                        f"✅ Đã lưu giao việc (`{new_dv_row['MaDauViecHeThong']}`, {cap_do_chon} / {float(diem_chon)} điểm) "
+                        f"vào `{saved_p}` & **Google Sheets** -> chuyển tới **{nguoi_duyet_ten}**."
                     )
                 else:
                     err_txt = f" (Google Sheets chưa ghi được: {save_meta.get('gs_error', '')})" if save_meta.get("gs_error") else ""
                     st.session_state["gv_mode2_saved_msg"] = (
-                        f"✅ Đã lưu giao việc (`{new_dv_row['MaDauViecHeThong']}`) trực tiếp vào `{saved_p}` -> chuyển tới **{nguoi_duyet_ten}**{err_txt}."
+                        f"✅ Đã lưu giao việc (`{new_dv_row['MaDauViecHeThong']}`, {cap_do_chon} / {float(diem_chon)} điểm) "
+                        f"trực tiếp vào `{saved_p}` -> chuyển tới **{nguoi_duyet_ten}**{err_txt}."
                     )
                 st.rerun()
 
@@ -2041,13 +2231,13 @@ def _render_che_do_giao_viec(
 
 
 # ==============================================================================
-# === KHỐI 4: XEM, GIAO TIẾP, XỬ LÝ, PHÊ DUYỆT (GIAO VIỆC & KẾT QUẢ) =======
+# === KHỐI 4: XEM, GIAO TIẾP, GIA HẠN, HỦY, XỬ LÝ, PHÊ DUYỆT & CHẤM ĐIỂM ===
 # ==============================================================================
 def _render_danh_sach_va_duyet_viec(
     df_kl, df_dv, p_luu, base_dir, nv_opts, nv_labels, phong_opts, phong_labels,
     current_manv, current_user, current_role, df_cb_gv=None, df_phonghub=None,
 ):
-    st.markdown("#### Xem giao việc, Giao tiếp việc, Xử lý giao việc & Phê duyệt")
+    st.markdown("#### Xem giao việc, Giao tiếp việc, Gia hạn / Hủy bỏ, Xử lý & Phê duyệt")
     if df_dv is None or df_dv.empty:
         st.info("Chưa có đầu việc nào.")
         return
@@ -2114,6 +2304,7 @@ def _render_danh_sach_va_duyet_viec(
             "Chờ phê duyệt kết quả",
             "Hoàn thành kết quả",
             "Trả lại chỉnh sửa",
+            "Đã hủy",
         ],
         key="gv_filter_status_group",
     )
@@ -2149,6 +2340,10 @@ def _render_danh_sach_va_duyet_viec(
         df_filtered = df_filtered[
             df_filtered["TrangThaiViec"].isin(["Trả lại chỉnh sửa giao việc", "Trả lại kết quả"])
         ]
+    elif nhom_loc == "Đã hủy":
+        df_filtered = df_filtered[
+            (df_filtered["TrangThaiViec"] == "Đã hủy") | (df_filtered["TrangThaiHuy"] == "Có")
+        ]
 
     if loc_phong != "Tất cả":
         df_filtered = df_filtered[df_filtered["PhongNhan"] == loc_phong]
@@ -2169,8 +2364,8 @@ def _render_danh_sach_va_duyet_viec(
     df_tbl = df_filtered[[
         c for c in [
             "_VAI_TRO_CUA_TOI", "MaDauViecHeThong", "MaKetLuan", "TieuDeViec", "PhongNhan",
-            "MaNV_ChuTri", "DS_PhoiHop", "DS_TheoDoi", "NguoiDuyetHienTai", "HanHoanThanh",
-            "TrangThaiViec", "NguoiDuyetGiaoViec", "NguoiDuyetKetQua",
+            "MaNV_ChuTri", "CapDoDinhGia", "DiemDinhGia", "HanGoc", "HanHoanThanh", "SoLanGiaHan",
+            "NguoiDuyetHienTai", "TrangThaiViec", "TrangThaiHuy",
         ] if c in df_filtered.columns
     ]].copy()
     for col_nv_disp in ["MaNV_ChuTri", "DS_PhoiHop", "DS_TheoDoi", "NguoiDuyetHienTai", "NguoiDuyetGiaoViec", "NguoiDuyetKetQua"]:
@@ -2182,7 +2377,7 @@ def _render_danh_sach_va_duyet_viec(
     st.dataframe(df_tbl, use_container_width=True, hide_index=True)
 
     ma_list = df_filtered["MaDauViecHeThong"].astype(str).tolist()
-    ma_chon = st.selectbox("Chọn mã đầu việc để Xem chi tiết / Giao tiếp / Xử lý / Phê duyệt:", options=ma_list, key="gv_detail_ma")
+    ma_chon = st.selectbox("Chọn mã đầu việc để Xem chi tiết / Giao tiếp / Gia hạn - Hủy / Xử lý / Phê duyệt:", options=ma_list, key="gv_detail_ma")
     row_v = df_filtered[df_filtered["MaDauViecHeThong"].astype(str) == ma_chon].iloc[0]
     trang_thai_cur = str(row_v.get("TrangThaiViec", "") or "")
     vai_tro_cur = str(row_v.get("_VAI_TRO_CUA_TOI", "") or "Theo dõi")
@@ -2193,6 +2388,10 @@ def _render_danh_sach_va_duyet_viec(
     co_quyen_duyet_nc = _co_quyen_phe_duyet_hien_tai(
         row_v, active_manv, current_role=current_role, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
     )
+    scoring_roles_mine = _lay_vai_tro_cham_diem_cua_user(
+        row_v, active_manv, current_user=current_user, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+    )
+    scoring_groups = _xac_dinh_nhom_cham_3_tieuchi(row_v, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub)
     actor_id = active_manv or _norm_manv_id(current_manv) or "System"
 
     with st.container(border=True):
@@ -2223,11 +2422,16 @@ def _render_danh_sach_va_duyet_viec(
 
         m1.write(f"**Chủ trì thực hiện:** {chu_tri_ten_v} | **ĐV:** `{row_v.get('PhongNhan', '') or '—'}`")
         m2.write(f"**Phối hợp:** {phoi_hop_ten_v} | **Theo dõi:** {theo_doi_ten_v}")
-        m3.write(f"**Trạng thái:** `{trang_thai_cur}` | **Hạn:** `{row_v.get('HanHoanThanh', '')}`")
+        m3.write(f"**Trạng thái:** `{trang_thai_cur}` | **Hạn:** `{row_v.get('HanHoanThanh', '')}` (Gốc: `{row_v.get('HanGoc', '') or row_v.get('HanHoanThanh', '')}`, Gia hạn: `{row_v.get('SoLanGiaHan', '') or '0'}`)")
         st.write(
-            f"**Chuỗi duyệt:** {chuoi_ten_v} | "
-            f"**Người duyệt nấc hiện tại:** **{nguoi_duyet_cur_ten}**"
+            f"**Định giá:** `{row_v.get('CapDoDinhGia', '') or 'Cấp 2 - Trung bình'}` — **{row_v.get('DiemDinhGia', '') or '20.0'} điểm** | "
+            f"**Chuỗi duyệt:** {chuoi_ten_v} | **Người duyệt nấc hiện tại:** **{nguoi_duyet_cur_ten}**"
         )
+        if str(row_v.get("TrangThaiHuy", "") or "") == "Có" or trang_thai_cur == "Đã hủy":
+            st.error(
+                f"🚫 **Đã hủy giao việc** bởi **{_lay_ten_can_bo(row_v.get('NguoiHuy', ''), df_cb_gv=df_cb_gv, nv_labels=nv_labels) or '—'}** "
+                f"lúc `{row_v.get('NgayHuy', '') or '—'}` — Lý do: {row_v.get('LyDoHuy', '') or '—'}"
+            )
         st.caption(
             f"• Duyệt giao việc: `{_ma_sang_ten_hien_thi(row_v.get('NguoiDuyetGiaoViec', ''), df_cb_gv=df_cb_gv, nv_labels=nv_labels) or '—'}` ({row_v.get('ThoiGianDuyetGiaoViec', '') or '—'}) | "
             f"Trình kết quả: `{_ma_sang_ten_hien_thi(row_v.get('NguoiTrinhKetQua', ''), df_cb_gv=df_cb_gv, nv_labels=nv_labels) or '—'}` ({row_v.get('ThoiGianTrinhKetQua', '') or '—'}) | "
@@ -2243,6 +2447,17 @@ def _render_danh_sach_va_duyet_viec(
         st.markdown("**How:**")
         st.write(row_v.get("How_CuTheHoa") or row_v.get("How_Chuan") or "(Chưa có)")
 
+        score_view_cols = [
+            c for c in [
+                "TienDo_TP", "ChatLuong_TP", "PhoiHop_TP",
+                "TienDo_PGD", "ChatLuong_PGD", "PhoiHop_PGD",
+                "TienDo_GD", "ChatLuong_GD", "PhoiHop_GD",
+            ] if c in df_dv_clean.columns
+        ]
+        if any(str(row_v.get(c, "") or "").strip() for c in score_view_cols):
+            st.markdown("**Bảng điểm 3 tiêu chí (Tiến độ / Chất lượng / Phối hợp — TP / PGĐPT / GĐ):**")
+            st.dataframe(df_dv_clean.loc[[row_v.name], score_view_cols], use_container_width=True, hide_index=True)
+
         if row_v.get("NoiDungXuLy"):
             st.markdown("**Nhật ký / Quá trình giao tiếp & xử lý:**")
             st.info(row_v.get("NoiDungXuLy"))
@@ -2255,6 +2470,134 @@ def _render_danh_sach_va_duyet_viec(
             prefix_key=f"view_{ma_chon}",
         )
 
+    # --------------------------------------------------------------------------
+    # GIA HẠN HOÀN THÀNH & HỦY BỎ GIAO VIỆC
+    # --------------------------------------------------------------------------
+    co_quyen_gh_huy = (
+        role_u == "ADMIN"
+        or ("Chủ trì thực hiện" in vai_tro_cur)
+        or ("Nhiệm vụ Phê duyệt" in vai_tro_cur)
+    )
+    if co_quyen_gh_huy and trang_thai_cur != "Hoàn thành":
+        with st.container(border=True):
+            st.markdown("#### ⏱️ Gia hạn hoàn thành & 🚫 Hủy bỏ giao việc")
+            c_gh_box, c_huy_box = st.columns(2, gap="large")
+
+            with c_gh_box:
+                st.markdown("**Gia hạn hạn hoàn thành**")
+                st.caption(
+                    f"Hạn gốc: `{row_v.get('HanGoc', '') or row_v.get('HanHoanThanh', '') or '—'}` | "
+                    f"Hạn hiện tại: `{row_v.get('HanHoanThanh', '') or '—'}` | "
+                    f"Số lần đã gia hạn: `{row_v.get('SoLanGiaHan', '') or '0'}`"
+                )
+                with st.form(key=f"gv_form_giahan_{ma_chon}"):
+                    han_moi_gh = st.text_input(
+                        "Hạn hoàn thành mới",
+                        value=str(row_v.get("HanHoanThanh", "") or ""),
+                    )
+                    ly_do_gh = st.text_area(
+                        "Lý do gia hạn (`LyDoGiaHan`)",
+                        value=str(row_v.get("LyDoGiaHan", "") or ""),
+                        height=75,
+                    )
+                    ghi_chu_gh = st.text_input("Ghi chú phê duyệt gia hạn", value="")
+                    f_b1, f_b2, f_b3 = st.columns(3)
+                    sub_dx_gh = f_b1.form_submit_button("📩 Đề xuất", use_container_width=True)
+                    sub_duyet_gh = f_b2.form_submit_button("✅ Duyệt GH", type="primary", use_container_width=True)
+                    sub_tuchoi_gh = f_b3.form_submit_button("❌ Từ chối", use_container_width=True)
+
+                if sub_dx_gh or sub_duyet_gh or sub_tuchoi_gh:
+                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    mask = df_dv_clean["MaDauViecHeThong"].astype(str) == ma_chon
+                    han_goc_cur = _strip_dot_zero_text(row_v.get("HanGoc", "")) or _strip_dot_zero_text(row_v.get("HanHoanThanh", ""))
+                    try:
+                        so_lan_cur = int(float(str(row_v.get("SoLanGiaHan", "") or "0").strip()))
+                    except ValueError:
+                        so_lan_cur = 0
+                    nhat_ky_cu = str(row_v.get("NoiDungXuLy", "") or "").strip()
+
+                    if sub_dx_gh:
+                        if not han_moi_gh.strip() or not ly_do_gh.strip():
+                            st.warning("Vui lòng nhập Hạn hoàn thành mới và Lý do gia hạn.")
+                        else:
+                            dong_gh = (
+                                f"[{now_str} - {my_ten_nv}] Đề xuất gia hạn -> Hạn mới: {han_moi_gh.strip()} "
+                                f"| Lý do: {ly_do_gh.strip()}"
+                            )
+                            df_dv_clean.loc[mask, "HanGoc"] = han_goc_cur
+                            df_dv_clean.loc[mask, "LyDoGiaHan"] = ly_do_gh.strip()
+                            df_dv_clean.loc[mask, "TrangThaiGiaHan"] = f"Chờ duyệt gia hạn -> {han_moi_gh.strip()}"
+                            df_dv_clean.loc[mask, "NoiDungXuLy"] = f"{nhat_ky_cu}\n{dong_gh}".strip() if nhat_ky_cu else dong_gh
+                            _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
+                            st.success(f"Đã gửi đề xuất gia hạn cho đầu việc {ma_chon}.")
+                            st.rerun()
+
+                    elif sub_duyet_gh:
+                        if not han_moi_gh.strip():
+                            st.warning("Vui lòng nhập Hạn hoàn thành mới để duyệt gia hạn.")
+                        else:
+                            so_lan_moi = so_lan_cur + 1
+                            dong_gh = (
+                                f"[{now_str} - {my_ten_nv}] Duyệt gia hạn (lần {so_lan_moi}) -> "
+                                f"Hạn mới: {han_moi_gh.strip()}"
+                                + (f" ({ghi_chu_gh.strip()})" if ghi_chu_gh.strip() else "")
+                            )
+                            df_dv_clean.loc[mask, "HanGoc"] = han_goc_cur
+                            df_dv_clean.loc[mask, "HanHoanThanh"] = han_moi_gh.strip()
+                            df_dv_clean.loc[mask, "SoLanGiaHan"] = str(so_lan_moi)
+                            if ly_do_gh.strip():
+                                df_dv_clean.loc[mask, "LyDoGiaHan"] = ly_do_gh.strip()
+                            df_dv_clean.loc[mask, "TrangThaiGiaHan"] = "Đã duyệt gia hạn"
+                            df_dv_clean.loc[mask, "NoiDungXuLy"] = f"{nhat_ky_cu}\n{dong_gh}".strip() if nhat_ky_cu else dong_gh
+                            _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
+                            st.success(f"Đã duyệt gia hạn (lần {so_lan_moi}) cho đầu việc {ma_chon}.")
+                            st.rerun()
+
+                    elif sub_tuchoi_gh:
+                        dong_gh = (
+                            f"[{now_str} - {my_ten_nv}] Từ chối gia hạn (giữ hạn {row_v.get('HanHoanThanh', '')})"
+                            + (f" ({ghi_chu_gh.strip()})" if ghi_chu_gh.strip() else "")
+                        )
+                        df_dv_clean.loc[mask, "HanGoc"] = han_goc_cur
+                        df_dv_clean.loc[mask, "TrangThaiGiaHan"] = "Từ chối gia hạn"
+                        df_dv_clean.loc[mask, "NoiDungXuLy"] = f"{nhat_ky_cu}\n{dong_gh}".strip() if nhat_ky_cu else dong_gh
+                        _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
+                        st.warning(f"Đã từ chối đề xuất gia hạn cho đầu việc {ma_chon}.")
+                        st.rerun()
+
+            with c_huy_box:
+                st.markdown("**Hủy bỏ giao việc**")
+                st.caption(f"Trạng thái hủy hiện tại: `{row_v.get('TrangThaiHuy', '') or 'Không'}`")
+                with st.form(key=f"gv_form_huy_{ma_chon}"):
+                    ly_do_huy_inp = st.text_area(
+                        "Lý do hủy bỏ (`LyDoHuy`)",
+                        value=str(row_v.get("LyDoHuy", "") or ""),
+                        height=75,
+                    )
+                    xac_nhan_huy_chk = st.checkbox("Xác nhận hủy bỏ đầu việc này")
+                    sub_huy = st.form_submit_button("🚫 Xác nhận Hủy bỏ giao việc", use_container_width=True)
+
+                if sub_huy:
+                    if not ly_do_huy_inp.strip():
+                        st.warning("Bắt buộc nhập Lý do hủy bỏ.")
+                    elif not xac_nhan_huy_chk:
+                        st.warning("Vui lòng tick xác nhận trước khi hủy bỏ đầu việc.")
+                    else:
+                        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        mask = df_dv_clean["MaDauViecHeThong"].astype(str) == ma_chon
+                        nhat_ky_cu = str(row_v.get("NoiDungXuLy", "") or "").strip()
+                        dong_huy = f"[{now_str} - {my_ten_nv}] Hủy bỏ giao việc — Lý do: {ly_do_huy_inp.strip()}"
+                        df_dv_clean.loc[mask, "TrangThaiViec"] = "Đã hủy"
+                        df_dv_clean.loc[mask, "TrangThaiHuy"] = "Có"
+                        df_dv_clean.loc[mask, "LyDoHuy"] = ly_do_huy_inp.strip()
+                        df_dv_clean.loc[mask, "NgayHuy"] = now_str
+                        df_dv_clean.loc[mask, "NguoiHuy"] = actor_id
+                        df_dv_clean.loc[mask, "NguoiDuyetHienTai"] = ""
+                        df_dv_clean.loc[mask, "NoiDungXuLy"] = f"{nhat_ky_cu}\n{dong_huy}".strip() if nhat_ky_cu else dong_huy
+                        _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
+                        st.error(f"Đã hủy bỏ đầu việc {ma_chon}.")
+                        st.rerun()
+
     if trang_thai_cur == "Trả lại chỉnh sửa giao việc":
         co_quyen_sua_gv = (
             role_u == "ADMIN"
@@ -2266,7 +2609,7 @@ def _render_danh_sach_va_duyet_viec(
             st.markdown("#### ✏️ Chỉnh sửa & Gửi duyệt lại công việc giao")
             st.warning(
                 "Đầu việc đang ở trạng thái **Trả lại chỉnh sửa giao việc**. "
-                "Vui lòng cập nhật nội dung/thông số giao việc bên dưới rồi bấm **Gửi duyệt lại giao việc**."
+                "Vui lòng cập nhật nội dung/định giá/thông số giao việc bên dưới rồi bấm **Gửi duyệt lại giao việc**."
             )
 
             if not co_quyen_sua_gv:
@@ -2279,6 +2622,28 @@ def _render_danh_sach_va_duyet_viec(
                     tieu_de_sua = st.text_input(
                         "Tên đầu việc giao",
                         value=str(row_v.get("TieuDeViec", "") or ""),
+                    )
+
+                    dg_sua1, dg_sua2 = st.columns(2)
+                    cap_do_opts = list(CAP_DO_DINH_GIA_MAC_DINH.keys())
+                    cap_do_sua_def = str(row_v.get("CapDoDinhGia", "") or "Cấp 2 - Trung bình")
+                    if cap_do_sua_def not in cap_do_opts:
+                        cap_do_sua_def = "Cấp 2 - Trung bình"
+                    cap_do_sua = dg_sua1.selectbox(
+                        "Cấp độ định giá (`CapDoDinhGia`)",
+                        options=cap_do_opts,
+                        index=cap_do_opts.index(cap_do_sua_def),
+                    )
+                    try:
+                        diem_sua_def = float(str(row_v.get("DiemDinhGia", "") or CAP_DO_DINH_GIA_MAC_DINH.get(cap_do_sua_def, 20.0)).strip())
+                    except ValueError:
+                        diem_sua_def = float(CAP_DO_DINH_GIA_MAC_DINH.get(cap_do_sua_def, 20.0))
+                    diem_sua = dg_sua2.number_input(
+                        "Điểm định giá (`DiemDinhGia`)",
+                        min_value=0.0,
+                        max_value=1000.0,
+                        step=1.0,
+                        value=diem_sua_def,
                     )
 
                     s_c1, s_c2 = st.columns(2)
@@ -2390,13 +2755,15 @@ def _render_danh_sach_va_duyet_viec(
                         nhat_ky_cu = str(row_v.get("NoiDungXuLy", "") or "").strip()
                         next_duyet_ten = _lay_ten_can_bo(nguoi_duyet_dau_moi, df_cb_gv=df_cb_gv, nv_labels=nv_labels) or "—"
                         dong_sua = (
-                            f"[{now_str} - {my_ten_nv}] Chỉnh sửa & gửi duyệt lại giao việc -> "
+                            f"[{now_str} - {my_ten_nv}] Chỉnh sửa ({cap_do_sua}, {float(diem_sua)} điểm) & gửi duyệt lại giao việc -> "
                             f"Người duyệt bước 1: {next_duyet_ten}"
                             + (f" ({ghi_chu_sua.strip()})" if ghi_chu_sua.strip() else "")
                         )
                         nhat_ky_moi = f"{nhat_ky_cu}\n{dong_sua}".strip() if nhat_ky_cu else dong_sua
 
                         df_dv_clean.loc[mask, "TieuDeViec"] = tieu_de_sua.strip()
+                        df_dv_clean.loc[mask, "CapDoDinhGia"] = cap_do_sua
+                        df_dv_clean.loc[mask, "DiemDinhGia"] = str(float(diem_sua))
                         df_dv_clean.loc[mask, "PhongNhan"] = _strip_dot_zero_text(phong_sua)
                         df_dv_clean.loc[mask, "MaNV_ChuTri"] = _norm_manv_id(chutri_sua)
                         df_dv_clean.loc[mask, "DS_PhoiHop"] = ";".join(_norm_manv_id(x) for x in phoi_hop_sua if _norm_manv_id(x))
@@ -2410,6 +2777,8 @@ def _render_danh_sach_va_duyet_viec(
                         df_dv_clean.loc[mask, "How_Chuan"] = how_s_clean
                         df_dv_clean.loc[mask, "How_CuTheHoa"] = how_s_clean
                         df_dv_clean.loc[mask, "HanHoanThanh"] = han_sua.strip()
+                        if not _strip_dot_zero_text(row_v.get("HanGoc", "")):
+                            df_dv_clean.loc[mask, "HanGoc"] = han_sua.strip()
                         df_dv_clean.loc[mask, "LuongDuyet"] = chuoi_sua_clean
                         df_dv_clean.loc[mask, "ChuoiPheDuyetDichDanh"] = chuoi_sua_clean
                         df_dv_clean.loc[mask, "TrangThaiViec"] = "Chờ phê duyệt giao việc"
@@ -2428,7 +2797,7 @@ def _render_danh_sach_va_duyet_viec(
         or ("Chủ trì thực hiện" in vai_tro_cur)
         or ("Nhiệm vụ Phê duyệt" in vai_tro_cur)
     )
-    if co_quyen_giao_tiep and trang_thai_cur not in ["Hoàn thành", "Trả lại chỉnh sửa giao việc"]:
+    if co_quyen_giao_tiep and trang_thai_cur not in ["Hoàn thành", "Đã hủy", "Trả lại chỉnh sửa giao việc"]:
         with st.container(border=True):
             st.markdown("#### 🔄 Giao tiếp việc (Phân công tiếp xử lý & cập nhật luồng)")
             with st.form(key=f"gv_form_giaotiep_{ma_chon}"):
@@ -2756,13 +3125,22 @@ def _render_danh_sach_va_duyet_viec(
 
     if trang_thai_cur == "Chờ phê duyệt kết quả":
         with st.container(border=True):
-            st.markdown("#### 🏁 Phê duyệt kết quả công việc")
+            st.markdown("#### 🏁 Phê duyệt kết quả công việc & Đánh giá 3 tiêu chí (Tiến độ / Chất lượng / Phối hợp)")
             tong_buoc_kq = max(len(chuoi_steps_resolved), 1)
             nguoi_duyet_kq_ten = _lay_ten_can_bo(nguoi_duyet_hien_tai_ma, df_cb_gv=df_cb_gv, nv_labels=nv_labels) or "Chưa gán"
+
+            tp_names_g = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in scoring_groups.get("TP", [])) or "—"
+            pgd_names_g = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in scoring_groups.get("PGD", [])) or "—"
+            gd_names_g = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in scoring_groups.get("GD", [])) or "—"
+
             st.caption(
                 f"Bước hiện tại: **Bước {step_idx_cur + 1}/{tong_buoc_kq}** — "
                 f"Người duyệt kết quả nấc hiện tại: **{nguoi_duyet_kq_ten}** "
                 f"| Người đăng nhập: **{my_ten_nv}** (`{active_manv or '—'}`)"
+            )
+            st.caption(
+                f"🎯 Nhóm chấm điểm theo phòng cán bộ (`{scoring_groups.get('phong_canbo') or '—'}`): "
+                f"**TP** ({tp_names_g}) | **PGĐPT** ({pgd_names_g}) | **GĐ** ({gd_names_g})"
             )
 
             _hien_thi_va_doc_file_dinh_kem(
@@ -2776,6 +3154,71 @@ def _render_danh_sach_va_duyet_viec(
                     f"(Đang chờ: **{nguoi_duyet_kq_ten}**)."
                 )
             else:
+                effective_score_roles = list(scoring_roles_mine)
+                if not effective_score_roles and role_u == "ADMIN":
+                    st.caption("Chế độ ADMIN: chọn vai trò cột điểm muốn ghi (nếu cần):")
+                    effective_score_roles = st.multiselect(
+                        "Vai trò chấm điểm (ADMIN)",
+                        options=["TP", "PGD", "GD"],
+                        default=[],
+                        key=f"gv_admin_score_roles_{ma_chon}",
+                    )
+
+                scores_entered = {}
+                role_label_map = {
+                    "TP": f"Trưởng phòng (TP — {tp_names_g})",
+                    "PGD": f"PGĐ Phụ trách (PGĐPT — {pgd_names_g})",
+                    "GD": f"Giám đốc (GĐ — {gd_names_g})",
+                }
+                if effective_score_roles:
+                    for r_tag in effective_score_roles:
+                        st.markdown(f"**Chấm 3 tiêu chí — {role_label_map.get(r_tag, r_tag)}**")
+                        sc1, sc2, sc3 = st.columns(3)
+
+                        def _init_sc(col_name, fallback=80.0):
+                            raw_v = str(row_v.get(col_name, "") or "").strip()
+                            if raw_v:
+                                try:
+                                    return float(raw_v)
+                                except ValueError:
+                                    pass
+                            return float(fallback)
+
+                        v_td = sc1.number_input(
+                            f"Tiến độ (`TienDo_{r_tag}`)",
+                            min_value=0.0,
+                            max_value=100.0,
+                            step=1.0,
+                            value=_init_sc(f"TienDo_{r_tag}", 80.0),
+                            key=f"gv_sc_td_{r_tag}_{ma_chon}",
+                        )
+                        v_cl = sc2.number_input(
+                            f"Chất lượng (`ChatLuong_{r_tag}`)",
+                            min_value=0.0,
+                            max_value=100.0,
+                            step=1.0,
+                            value=_init_sc(f"ChatLuong_{r_tag}", 80.0),
+                            key=f"gv_sc_cl_{r_tag}_{ma_chon}",
+                        )
+                        v_ph = sc3.number_input(
+                            f"Phối hợp (`PhoiHop_{r_tag}`)",
+                            min_value=0.0,
+                            max_value=100.0,
+                            step=1.0,
+                            value=_init_sc(f"PhoiHop_{r_tag}", 80.0),
+                            key=f"gv_sc_ph_{r_tag}_{ma_chon}",
+                        )
+                        scores_entered[r_tag] = {
+                            "TienDo": float(v_td),
+                            "ChatLuong": float(v_cl),
+                            "PhoiHop": float(v_ph),
+                        }
+                else:
+                    st.info(
+                        "Tài khoản hiện tại không thuộc nhóm **TP / PGĐPT / GĐ** của cán bộ chủ trì theo bảng tham số "
+                        "— chỉ thực hiện thao tác phê duyệt/trả lại luồng, không ghi điểm 3 tiêu chí."
+                    )
+
                 nhan_xet_kq = st.text_input(
                     "Ý kiến / Ghi chú phê duyệt kết quả",
                     value="",
@@ -2794,6 +3237,16 @@ def _render_danh_sach_va_duyet_viec(
                     mask = df_dv_clean["MaDauViecHeThong"].astype(str) == ma_chon
                     nhat_ky_cu = str(row_v.get("NoiDungXuLy", "") or "").strip()
 
+                    score_notes = []
+                    for r_tag, s_vals in scores_entered.items():
+                        df_dv_clean.loc[mask, f"TienDo_{r_tag}"] = str(s_vals["TienDo"])
+                        df_dv_clean.loc[mask, f"ChatLuong_{r_tag}"] = str(s_vals["ChatLuong"])
+                        df_dv_clean.loc[mask, f"PhoiHop_{r_tag}"] = str(s_vals["PhoiHop"])
+                        score_notes.append(
+                            f"{r_tag}[TĐ={s_vals['TienDo']}, CL={s_vals['ChatLuong']}, PH={s_vals['PhoiHop']}]"
+                        )
+                    score_txt = f" | Điểm: {', '.join(score_notes)}" if score_notes else ""
+
                     next_approver_kq = ""
                     if chuoi_steps_resolved and (step_idx_cur + 1 < len(chuoi_steps_resolved)):
                         next_approver_kq = _strip_dot_zero_text(chuoi_steps_resolved[step_idx_cur + 1]["ma_nv"])
@@ -2802,18 +3255,21 @@ def _render_danh_sach_va_duyet_viec(
                         next_kq_ten = _lay_ten_can_bo(next_approver_kq, df_cb_gv=df_cb_gv, nv_labels=nv_labels)
                         dong_duyet = (
                             f"[{now_str} - {my_ten_nv}] Duyệt kết quả Bước {step_idx_cur + 1}/{tong_buoc_kq}: "
-                            f"{nhan_xet_kq or 'Đạt yêu cầu'} -> Chuyển {next_kq_ten}"
+                            f"{nhan_xet_kq or 'Đạt yêu cầu'}{score_txt} -> Chuyển {next_kq_ten}"
                         )
                         nhat_ky_moi = f"{nhat_ky_cu}\n{dong_duyet}".strip() if nhat_ky_cu else dong_duyet
                         df_dv_clean.loc[mask, "NguoiDuyetHienTai"] = next_approver_kq
                         df_dv_clean.loc[mask, "NoiDungXuLy"] = nhat_ky_moi
                         _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
                         st.success(
-                            f"Đã duyệt kết quả Bước {step_idx_cur + 1}/{tong_buoc_kq} "
+                            f"Đã duyệt kết quả Bước {step_idx_cur + 1}/{tong_buoc_kq}{score_txt} "
                             f"-> Chuyển tiếp Bước {step_idx_cur + 2}: {next_kq_ten}."
                         )
                     else:
-                        dong_duyet = f"[{now_str} - {my_ten_nv}] Phê duyệt hoàn tất kết quả: {nhan_xet_kq or 'Đạt yêu cầu'}"
+                        dong_duyet = (
+                            f"[{now_str} - {my_ten_nv}] Phê duyệt hoàn tất kết quả: "
+                            f"{nhan_xet_kq or 'Đạt yêu cầu'}{score_txt}"
+                        )
                         nhat_ky_moi = f"{nhat_ky_cu}\n{dong_duyet}".strip() if nhat_ky_cu else dong_duyet
                         df_dv_clean.loc[mask, "TrangThaiViec"] = "Hoàn thành"
                         df_dv_clean.loc[mask, "NguoiDuyetHienTai"] = ""
@@ -2821,7 +3277,7 @@ def _render_danh_sach_va_duyet_viec(
                         df_dv_clean.loc[mask, "ThoiGianDuyetKetQua"] = now_str
                         df_dv_clean.loc[mask, "NoiDungXuLy"] = nhat_ky_moi
                         _save_luu_giaoviec(p_luu, df_kl_clean, df_dv_clean)
-                        st.success(f"Đã phê duyệt kết quả nấc cuối và chuyển đầu việc {ma_chon} sang trạng thái Hoàn thành!")
+                        st.success(f"Đã phê duyệt kết quả nấc cuối{score_txt} và chuyển đầu việc {ma_chon} sang trạng thái Hoàn thành!")
                     st.rerun()
 
                 if bk2.button("↩️ Trả lại kết quả để làm bổ sung", use_container_width=True, key=f"gv_btn_reject_kq_{ma_chon}"):
@@ -2854,8 +3310,8 @@ def _phan_tich_han_canh_bao(han_str, ngay_tao_str="", trang_thai="", ref_dt=None
       - "🟡 Vàng (Còn 3 ngày)": 1 < so_ngay <= 3
       - "🟢 Bình thường": so_ngay > 3 hoặc chưa có hạn hợp lệ
     """
-    if str(trang_thai or "").strip() == "Hoàn thành":
-        return "Hoàn thành", None, None
+    if str(trang_thai or "").strip() in ("Hoàn thành", "Đã hủy"):
+        return str(trang_thai or "").strip(), None, None
 
     now_dt = ref_dt or datetime.now()
     raw_h = str(han_str or "").strip()
@@ -3027,6 +3483,7 @@ def _render_bao_cao_dashboard_giaoviec(
     )
     df_bc["CanhBaoHan"] = [x[0] for x in parsed_cb]
     df_bc["SoNgayConLai"] = [x[1] for x in parsed_cb]
+    df_bc["_DIEM_DG_NUM"] = pd.to_numeric(df_bc["DiemDinhGia"], errors="coerce").fillna(0.0)
 
     df_bc["_TT_CHODUYET_GV"] = (df_bc["TrangThaiViec"] == "Chờ phê duyệt giao việc").astype(int)
     df_bc["_TT_DANG_XULY"] = df_bc["TrangThaiViec"].isin(["Đã giao (Chờ thực hiện)", "Đang xử lý"]).astype(int)
@@ -3035,20 +3492,24 @@ def _render_bao_cao_dashboard_giaoviec(
     df_bc["_TT_TRA_LAI"] = df_bc["TrangThaiViec"].isin(
         ["Trả lại chỉnh sửa giao việc", "Trả lại kết quả"]
     ).astype(int)
+    df_bc["_TT_DA_HUY"] = (
+        (df_bc["TrangThaiViec"] == "Đã hủy") | (df_bc["TrangThaiHuy"] == "Có")
+    ).astype(int)
 
     df_bc["_CB_VANG_3N"] = (df_bc["CanhBaoHan"] == "🟡 Vàng (Còn 3 ngày)").astype(int)
     df_bc["_CB_DO_1N"] = (df_bc["CanhBaoHan"] == "🔴 Đỏ vừa (Còn 1 ngày)").astype(int)
     df_bc["_CB_QUAHAN"] = (df_bc["CanhBaoHan"] == "🟥 Đỏ đậm (Quá hạn)").astype(int)
 
     st.markdown("##### 📌 Tổng quan trạng thái xử lý & phê duyệt")
-    s1, s2, s3, s4, s5 = st.columns(5)
+    s1, s2, s3, s4, s5, s6 = st.columns(6)
     s1.metric("Chờ duyệt giao việc", f"{int(df_bc['_TT_CHODUYET_GV'].sum()):,}")
     s2.metric("Đang xử lý", f"{int(df_bc['_TT_DANG_XULY'].sum()):,}")
-    s3.metric("Đang chờ duyệt hoàn thành", f"{int(df_bc['_TT_CHODUYET_HT'].sum()):,}")
+    s3.metric("Đang chờ duyệt HT", f"{int(df_bc['_TT_CHODUYET_HT'].sum()):,}")
     s4.metric("Hoàn thành", f"{int(df_bc['_TT_HOAN_THANH'].sum()):,}")
     s5.metric("Trả lại chỉnh sửa", f"{int(df_bc['_TT_TRA_LAI'].sum()):,}")
+    s6.metric("Đã hủy / Tổng điểm", f"{int(df_bc['_TT_DA_HUY'].sum()):,} / {df_bc['_DIEM_DG_NUM'].sum():.1f}")
 
-    st.markdown("##### 🚨 Cảnh báo hạn hoàn thành (chỉ tính đầu việc chưa hoàn thành)")
+    st.markdown("##### 🚨 Cảnh báo hạn hoàn thành (chỉ tính đầu việc chưa hoàn thành / chưa hủy)")
     a1, a2, a3 = st.columns(3)
     a1.metric("🟡 Vàng — Còn 3 ngày", f"{int(df_bc['_CB_VANG_3N'].sum()):,}")
     a2.metric("🔴 Đỏ vừa — Còn 1 ngày", f"{int(df_bc['_CB_DO_1N'].sum()):,}")
@@ -3081,6 +3542,8 @@ def _render_bao_cao_dashboard_giaoviec(
             DangXuLy=("_TT_DANG_XULY", "sum"),
             ChoDuyetHoanThanh=("_TT_CHODUYET_HT", "sum"),
             HoanThanh=("_TT_HOAN_THANH", "sum"),
+            DaHuy=("_TT_DA_HUY", "sum"),
+            TongDiemDinhGia=("_DIEM_DG_NUM", "sum"),
             Vang_Con3Ngay=("_CB_VANG_3N", "sum"),
             DoVua_Con1Ngay=("_CB_DO_1N", "sum"),
             DoDam_QuaHan=("_CB_QUAHAN", "sum"),
@@ -3105,6 +3568,8 @@ def _render_bao_cao_dashboard_giaoviec(
         "DangXuLy",
         "ChoDuyetHoanThanh",
         "HoanThanh",
+        "DaHuy",
+        "TongDiemDinhGia",
         "Vang_Con3Ngay",
         "DoVua_Con1Ngay",
         "DoDam_QuaHan",
@@ -3133,6 +3598,8 @@ def _render_bao_cao_dashboard_giaoviec(
                 DangXuLy=("_TT_DANG_XULY", "sum"),
                 ChoDuyetHoanThanh=("_TT_CHODUYET_HT", "sum"),
                 HoanThanh=("_TT_HOAN_THANH", "sum"),
+                DaHuy=("_TT_DA_HUY", "sum"),
+                TongDiemDinhGia=("_DIEM_DG_NUM", "sum"),
                 Vang_Con3Ngay=("_CB_VANG_3N", "sum"),
                 DoVua_Con1Ngay=("_CB_DO_1N", "sum"),
                 DoDam_QuaHan=("_CB_QUAHAN", "sum"),
@@ -3153,6 +3620,8 @@ def _render_bao_cao_dashboard_giaoviec(
             "DangXuLy",
             "ChoDuyetHoanThanh",
             "HoanThanh",
+            "DaHuy",
+            "TongDiemDinhGia",
             "Vang_Con3Ngay",
             "DoVua_Con1Ngay",
             "DoDam_QuaHan",
@@ -3212,11 +3681,20 @@ def _render_bao_cao_dashboard_giaoviec(
         "TieuDeViec",
         "PhongNhan",
         "MaNV_ChuTri",
+        "CapDoDinhGia",
+        "DiemDinhGia",
         "NguoiDuyetHienTai",
+        "HanGoc",
         "HanHoanThanh",
+        "SoLanGiaHan",
         "SoNgayConLai",
         "CanhBaoHan",
         "TrangThaiViec",
+        "TrangThaiHuy",
+        "LyDoHuy",
+        "TienDo_TP", "ChatLuong_TP", "PhoiHop_TP",
+        "TienDo_PGD", "ChatLuong_PGD", "PhoiHop_PGD",
+        "TienDo_GD", "ChatLuong_GD", "PhoiHop_GD",
         "NguoiDuyetGiaoViec",
         "NguoiDuyetKetQua",
         "NgayTao",
