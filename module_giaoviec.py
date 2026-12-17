@@ -4315,40 +4315,58 @@ def render_module_giaoviec(
         columns=["Tenphonghub", "Maphonghub", "TP", "PGĐPT"]
     )
 
-    df_cb_gv = (
-        _chuan_hoa_canbo_4cot(df_canbo, df_phonghub=df_phonghub)
-        if (df_canbo is not None and not df_canbo.empty)
-        else pd.DataFrame(columns=["_MA_NV", "_TEN_NV", "Maphonghub", "PHONG", "DonVi", "NhomQuyen", "PGĐ PT", "_CAPBAC_GV", "_LABEL_GV"])
-    )
+    df_cb_gv = pd.DataFrame()
+    if df_canbo is not None and not df_canbo.empty:
+        df_cb_gv = _chuan_hoa_canbo_4cot(df_canbo, df_phonghub=df_phonghub)
 
-    nv_opts = df_cb_gv["_MA_NV"].tolist() if not df_cb_gv.empty else []
-    nv_labels = dict(zip(df_cb_gv["_MA_NV"], df_cb_gv["_LABEL_GV"])) if not df_cb_gv.empty else {}
-    if not nv_opts:
-        fallback_user = _norm_manv_id(current_manv or current_user) or "NV01"
-        nv_opts = [fallback_user]
-        nv_labels = {fallback_user: f"{fallback_user} — {current_user or fallback_user}"}
-
-    phong_opts = []
-    phong_labels = {}
-    if not df_phonghub.empty:
-        for _, r_ph in df_phonghub.iterrows():
-            m_ph = _strip_dot_zero_text(r_ph.get("Maphonghub", ""))
-            t_ph = str(r_ph.get("Tenphonghub", "") or m_ph).strip()
-            if m_ph and m_ph not in phong_opts:
-                phong_opts.append(m_ph)
-                phong_labels[m_ph] = f"{m_ph} — {t_ph}" if (t_ph and t_ph != m_ph) else t_ph
+    if df_cb_gv.empty:
+        path_cb = _tim_file_thamso_giaoviec(
+            base_dir=base_dir,
+            active_data_dir=active_data_dir,
+            candidates=["Thamso_canbo.xlsx", "thamso_canbo.xlsx", "ThamSo_CanBo.xlsx"],
+            prefer_params_first=False,
+        )
+        if path_cb:
+            try:
+                xls_cb = pd.ExcelFile(path_cb, engine="openpyxl")
+                sh_cb = "Thamso_canbo" if "Thamso_canbo" in xls_cb.sheet_names else xls_cb.sheet_names[0]
+                df_cb_raw = pd.read_excel(xls_cb, sheet_name=sh_cb, dtype=str)
+                df_cb_gv = _chuan_hoa_canbo_4cot(df_cb_raw, df_phonghub=df_phonghub)
+            except Exception:
+                df_cb_gv = pd.DataFrame()
 
     if not df_cb_gv.empty:
-        for _, r_cb in df_cb_gv.iterrows():
-            m_p = _strip_dot_zero_text(r_cb.get("_MA_PHONG", ""))
-            t_p = str(r_cb.get("_TEN_PHONG", "") or m_p).strip()
-            if m_p and m_p not in phong_opts:
-                phong_opts.append(m_p)
-                phong_labels[m_p] = f"{m_p} — {t_p}" if (t_p and t_p != m_p) else t_p
+        nv_opts = df_cb_gv["_MA_NV"].tolist()
+        nv_labels = dict(zip(df_cb_gv["_MA_NV"], df_cb_gv["_LABEL_GV"]))
+    else:
+        nv_opts = ["NV01", "NV02", "NV03", "NV04", "NV05"]
+        nv_labels = {
+            "NV01": "NV01 — Cán bộ 1",
+            "NV02": "NV02 — Cán bộ 2",
+            "NV03": "NV03 — Cán bộ 3",
+            "NV04": "NV04 — Cán bộ 4",
+            "NV05": "NV05 — Cán bộ 5",
+        }
 
-    if not phong_opts:
-        phong_opts = ["P01", "P02"]
-        phong_labels = {"P01": "P01 — Đơn vị 1", "P02": "P02 — Đơn vị 2"}
+    if df_phonghub is not None and not df_phonghub.empty:
+        phong_opts = df_phonghub["Maphonghub"].tolist()
+        phong_labels = {
+            r["Maphonghub"]: (
+                f"{r['Tenphonghub']} ({r['Maphonghub']})"
+                if r["Tenphonghub"] and r["Tenphonghub"] != r["Maphonghub"]
+                else r["Maphonghub"]
+            )
+            for _, r in df_phonghub.iterrows()
+        }
+    else:
+        phong_opts = ["P_KHOQUY", "P_NGANQUY", "P_THE", "P_TTQT", "P_TH"]
+        phong_labels = {
+            "P_KHOQUY": "Phòng Kho quỹ (P_KHOQUY)",
+            "P_NGANQUY": "Phòng Ngân quỹ (P_NGANQUY)",
+            "P_THE": "Phòng Thẻ (P_THE)",
+            "P_TTQT": "Phòng TTQT (P_TTQT)",
+            "P_TH": "Phòng Tổng hợp (P_TH)",
+        }
 
     goi_y_ptp = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["PHÓ TRƯỞNG PHÒNG", "PHO TRUONG PHONG", "PTP"])
     goi_y_tp = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["TRƯỞNG PHÒNG", "TRUONG PHONG", "TP"])
@@ -4359,31 +4377,22 @@ def render_module_giaoviec(
         base_dir=base_dir,
         active_data_dir=active_data_dir,
         candidates=[
-            "Danhmuc_c2_webapp.xlsx",
-            "danhmuc_c2_webapp.xlsx",
             "Thamso_danhmuc_congviec.xlsx",
-            "Thamso_danhmuc_dauviec.xlsx",
-            "DanhMuc_CongViec.xlsx",
+            "thamso_danhmuc_congviec.xlsx",
+            "DanhMuc_CongViec_ThuongXuyen.xlsx",
             "DanhMuc_DauViec.xlsx",
         ],
-        prefer_params_first=True,
+        prefer_params_first=False,
     )
     df_dm, df_pc = _load_daumuc_giaoviec_cached(dm_path) if dm_path else (pd.DataFrame(), pd.DataFrame())
 
     df_kl, df_dv = _load_luu_giaoviec(p_luu)
 
-    st.markdown("## 📌 Quản lý Kết luận & Giao việc")
-    st.caption(
-        "Luồng quy trình: **1 - Soạn thảo kết luận** → **2 - Giao việc** "
-        "(1 - Từ kết luận | 2 - Từ công việc thường xuyên | 3 - Từ nhập mới công việc phát sinh) "
-        "→ **3 - Xem giao việc, Giao tiếp việc, Gia hạn / Hủy bỏ, Xử lý & Phê duyệt** → **4 - Dashboard & Báo cáo**."
-    )
-
     tab1, tab2, tab3, tab4 = st.tabs([
-        "1 - Soạn thảo kết luận",
-        "2 - Giao việc",
-        "3 - Xem, Giao tiếp, Gia hạn/Hủy, Xử lý & Phê duyệt",
-        "4 - Dashboard & Báo cáo",
+        "1. Soạn thảo kết luận",
+        "2. Giao việc",
+        "3. Xem giao việc & Phê duyệt",
+        "4. Dashboard & Báo cáo",
     ])
 
     with tab1:
@@ -4447,3 +4456,34 @@ def render_module_giaoviec(
             current_manv=current_manv,
             current_role=current_role,
         )
+
+
+def show_ketluan_giaoviec_page(
+    base_dir=None,
+    active_data_dir=None,
+    df_canbo=None,
+    current_manv="",
+    current_user="",
+    current_role="NV",
+    **kwargs,
+):
+    """Hàm tương thích ngược cho _call_giaoviec_page trong app_web.py."""
+    if base_dir is None:
+        base_dir = kwargs.get("BASE_DIR") or os.getcwd()
+    if active_data_dir is None:
+        active_data_dir = kwargs.get("data_dir") or os.path.join(base_dir, "data_source")
+    if df_canbo is None:
+        df_canbo = kwargs.get("df_cb")
+
+    current_manv = current_manv or kwargs.get("manv", "") or kwargs.get("ma_nv", "")
+    current_user = current_user or kwargs.get("username", "") or kwargs.get("user", "") or current_manv
+    current_role = current_role or kwargs.get("role", "") or kwargs.get("quyen", "") or "NV"
+
+    return render_module_giaoviec(
+        base_dir=base_dir,
+        active_data_dir=active_data_dir,
+        df_canbo=df_canbo,
+        current_manv=current_manv,
+        current_user=current_user,
+        current_role=current_role,
+    )
