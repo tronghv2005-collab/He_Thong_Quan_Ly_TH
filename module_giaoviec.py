@@ -262,7 +262,6 @@ def _load_daumuc_giaoviec_cached(path_str):
         return pd.DataFrame(), pd.DataFrame()
     xls = pd.ExcelFile(path_str, engine="openpyxl")
 
-    # Ưu tiên tuyệt đối sheet Danhmuc_c2_webapp cho công việc cấp 2
     sheet_c2 = next(
         (s for s in xls.sheet_names if str(s).strip().lower() == "danhmuc_c2_webapp"),
         None,
@@ -1549,7 +1548,7 @@ def _set_gv_form_values(
         if _to_int_or_none(diem_dinh_gia) is None
         else _to_int_or_none(diem_dinh_gia)
     )
-    st.session_state["gv_pending_form_values"] = {
+    pending_dict = {
         "gv_selected_stt": int(selected_stt),
         "gv_td_chot": str(tieu_de or "")[:160],
         "gv_what_edit": _chuan_hoa_gach_dau_dong(what_text, 4),
@@ -1563,10 +1562,11 @@ def _set_gv_form_values(
         "gv_cap_do_dinh_gia": cap_do_clean,
         "gv_diem_dinh_gia": diem_val,
     }
-    if chu_tri_viec is not None:
-        st.session_state["gv_pending_form_values"]["gv_chutri_viec"] = _norm_manv_id(chu_tri_viec)
-    if phong_nhan is not None:
-        st.session_state["gv_pending_form_values"]["gv_phong_nhan"] = _strip_dot_zero_text(phong_nhan)
+    if chu_tri_viec is not None and str(chu_tri_viec).strip():
+        pending_dict["gv_chutri_viec"] = _norm_manv_id(chu_tri_viec)
+    if phong_nhan is not None and str(phong_nhan).strip():
+        pending_dict["gv_phong_nhan"] = _strip_dot_zero_text(phong_nhan)
+    st.session_state["gv_pending_form_values"] = pending_dict
 
 
 def _apply_pending_gv_form_values(nv_opts, phong_opts):
@@ -1583,21 +1583,17 @@ def _apply_pending_gv_form_values(nv_opts, phong_opts):
     st.session_state.setdefault("gv_cap_do_dinh_gia", "Cấp 2 - Trung bình")
     st.session_state.setdefault("gv_diem_dinh_gia", 20)
 
+    pending = st.session_state.pop("gv_pending_form_values", None)
+    if isinstance(pending, dict):
+        for k, v in pending.items():
+            if k == "gv_diem_dinh_gia":
+                v = int(_to_int_or_none(v) if _to_int_or_none(v) is not None else 20)
+            st.session_state[k] = v
+
     if nv_opts and st.session_state.get("gv_chutri_viec") not in nv_opts:
         st.session_state["gv_chutri_viec"] = nv_opts[0]
     if phong_opts and st.session_state.get("gv_phong_nhan") not in phong_opts:
         st.session_state["gv_phong_nhan"] = phong_opts[0]
-
-    pending = st.session_state.pop("gv_pending_form_values", None)
-    if isinstance(pending, dict):
-        for k, v in pending.items():
-            if k == "gv_chutri_viec" and nv_opts and v not in nv_opts:
-                continue
-            if k == "gv_phong_nhan" and phong_opts and v not in phong_opts:
-                continue
-            if k == "gv_diem_dinh_gia":
-                v = int(_to_int_or_none(v) if _to_int_or_none(v) is not None else 20)
-            st.session_state[k] = v
 
 
 def _nap_dau_viec_tu_kl_sang_khoi1(item_obj, kl_row, nv_opts, phong_opts):
@@ -1689,9 +1685,6 @@ def _lay_gia_tri_dong_thamso(row_dm, keys, default=""):
 
 
 def _xay_dung_ma_va_ten_c2(row_dm, fallback_key):
-    """
-    Trích xuất mã danh mục cấp 2 và tên công việc cấp 2 từ một dòng trong Danhmuc_c2_webapp.
-    """
     ma_d = _strip_dot_zero_text(
         _lay_gia_tri_dong_thamso(
             row_dm,
@@ -1732,11 +1725,109 @@ def _xay_dung_ma_va_ten_c2(row_dm, fallback_key):
     return ma_d, ten_c2
 
 
-def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallback_key="1"):
+def _giai_ma_phong_va_canbo_c2(row_dm, df_pc, df_cb_gv, df_phonghub, nv_opts, phong_opts):
     """
-    Tự động ánh xạ các cột từ dòng công việc cấp 2 (Danhmuc_c2_webapp) vào tương ứng
-    các trường của Khối 1 để người dùng chỉ cần điền thêm ô còn trống hoặc sửa đổi.
+    Lấy đúng Phòng và Cán bộ chủ trì theo chính dòng công việc cấp 2 trong Danhmuc_c2_webapp
+    (không tự động bị ép về phòng/cán bộ khác).
     """
+    phong_raw = _strip_dot_zero_text(
+        _lay_gia_tri_dong_thamso(
+            row_dm,
+            [
+                "PhongNhan", "Maphonghub", "MaPhongHub", "MaPhong", "Phong",
+                "PhongBan", "DonVi", "DonViThucHien", "TenPhong", "Tenphonghub",
+            ],
+            "",
+        )
+    )
+    nv_raw = _strip_dot_zero_text(
+        _lay_gia_tri_dong_thamso(
+            row_dm,
+            [
+                "MaNV_ChuTri", "ChuTri", "CanBoChuTri", "NguoiChuTri",
+                "MaNV", "CanBoThucHien", "NguoiThucHien", "TenNV", "HoTen",
+            ],
+            "",
+        )
+    )
+
+    if df_pc is not None and not df_pc.empty:
+        ma_dm_check = _strip_dot_zero_text(
+            _lay_gia_tri_dong_thamso(
+                row_dm,
+                ["MaDanhMucChuan", "MaDanhMucC2", "MaDanhMuc", "MaCongViec", "MaDauViec", "Ma"],
+                "",
+            )
+        )
+        dm_col_pc = next(
+            (
+                c
+                for c in df_pc.columns
+                if re.sub(r"[^A-Z0-9]", "", str(c).upper())
+                in {"MADANHMUCCHUAN", "MADANHMUCC2", "MADANHMUC", "MACONGVIEC", "MADAUVIEC", "MA"}
+            ),
+            None,
+        )
+        if dm_col_pc and ma_dm_check:
+            pc_match = df_pc[df_pc[dm_col_pc].apply(_strip_dot_zero_text).str.upper() == ma_dm_check.upper()]
+            if not pc_match.empty:
+                r_pc = pc_match.iloc[0]
+                if not phong_raw:
+                    phong_raw = _strip_dot_zero_text(
+                        _lay_gia_tri_dong_thamso(r_pc, ["PhongNhan", "Maphonghub", "MaPhong", "Phong", "DonVi"], "")
+                    )
+                if not nv_raw:
+                    nv_raw = _strip_dot_zero_text(
+                        _lay_gia_tri_dong_thamso(r_pc, ["MaNV_ChuTri", "ChuTri", "CanBoChuTri", "MaNV"], "")
+                    )
+
+    # Chuẩn hóa mã cán bộ: hỗ trợ cả mã NV lẫn chuỗi "MaNV - TenNV" hoặc khớp tên trong Thamso_canbo
+    matched_nv = None
+    for cand_code in _extract_manv_list(nv_raw):
+        if cand_code in nv_opts:
+            matched_nv = cand_code
+            break
+    if not matched_nv and nv_raw and df_cb_gv is not None and not df_cb_gv.empty:
+        nv_low = nv_raw.lower()
+        for _, r_cb in df_cb_gv.iterrows():
+            ma_cb = _norm_manv_id(r_cb.get("_MA_NV", ""))
+            ten_cb = str(r_cb.get("_TEN_NV", "") or "").strip().lower()
+            if ma_cb in nv_opts and ten_cb and (ten_cb == nv_low or ten_cb in nv_low or nv_low in ten_cb):
+                matched_nv = ma_cb
+                break
+
+    # Chuẩn hóa phòng/HUB theo đúng giá trị của dòng công việc cấp 2
+    matched_phong = None
+    if phong_raw and df_phonghub is not None and not df_phonghub.empty:
+        p_up = phong_raw.upper()
+        for _, r_ph in df_phonghub.iterrows():
+            m_ph = _strip_dot_zero_text(r_ph.get("Maphonghub", ""))
+            t_ph = str(r_ph.get("Tenphonghub", "") or "").strip()
+            if m_ph.upper() == p_up or t_ph.upper() == p_up or (t_ph and (p_up in t_ph.upper() or t_ph.upper() in p_up)):
+                if m_ph in phong_opts:
+                    matched_phong = m_ph
+                    break
+
+    if not matched_phong and phong_raw:
+        for ph in phong_opts:
+            if str(ph).strip().upper() == phong_raw.upper() or phong_raw.lower() in str(ph).lower():
+                matched_phong = ph
+                break
+
+    # Nếu dòng có cán bộ chủ trì rõ ràng nhưng chưa có cột phòng thì suy ra phòng của chính cán bộ đó
+    if not matched_phong and matched_nv:
+        ma_ph_cb, _, _ = _lay_phong_cua_canbo_duoc_phe_duyet(
+            matched_nv, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+        )
+        if ma_ph_cb in phong_opts:
+            matched_phong = ma_ph_cb
+
+    return matched_phong, matched_nv, phong_raw, nv_raw
+
+
+def _nap_dau_viec_tu_thamso_sang_khoi1(
+    row_dm, df_pc, df_cb_gv, df_phonghub, nv_opts, phong_opts, fallback_key="1"
+):
     ma_dm, ten_viec = _xay_dung_ma_va_ten_c2(row_dm, fallback_key=fallback_key)
 
     what_raw = _lay_gia_tri_dong_thamso(
@@ -1764,20 +1855,6 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallb
         ["HanHoanThanh", "ThoiHan", "ThoiHanHoanThanh", "TanSuat", "HanMacDinh"],
         "T+1 17:00",
     )
-    phong_raw = _strip_dot_zero_text(
-        _lay_gia_tri_dong_thamso(
-            row_dm,
-            ["PhongNhan", "Maphonghub", "MaPhongHub", "Phong", "DonVi", "DonViThucHien"],
-            "",
-        )
-    )
-    nv_raw = _norm_manv_id(
-        _lay_gia_tri_dong_thamso(
-            row_dm,
-            ["MaNV_ChuTri", "ChuTri", "CanBoChuTri", "NguoiChuTri", "MaNV"],
-            "",
-        )
-    )
     cap_do_raw = _lay_gia_tri_dong_thamso(
         row_dm,
         ["CapDoDinhGia", "CapDo", "MucDo", "CapDoCongViec"],
@@ -1789,30 +1866,16 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallb
         "",
     )
 
-    if df_pc is not None and not df_pc.empty:
-        dm_col_pc = next(
-            (c for c in df_pc.columns if re.sub(r"[^A-Z0-9]", "", str(c).upper()) in {"MADANHMUCCHUAN", "MADANHMUCC2", "MADANHMUC", "MADAUVIEC", "MA"}),
-            None,
-        )
-        if dm_col_pc:
-            pc_match = df_pc[df_pc[dm_col_pc].apply(_strip_dot_zero_text).str.upper() == ma_dm.upper()]
-            if not pc_match.empty:
-                r_pc = pc_match.iloc[0]
-                if not phong_raw:
-                    phong_raw = _strip_dot_zero_text(
-                        _lay_gia_tri_dong_thamso(r_pc, ["PhongNhan", "Maphonghub", "Phong", "DonVi"], "")
-                    )
-                if not nv_raw:
-                    nv_raw = _norm_manv_id(
-                        _lay_gia_tri_dong_thamso(r_pc, ["MaNV_ChuTri", "ChuTri", "CanBoChuTri", "MaNV"], "")
-                    )
-                if not han_raw:
-                    han_raw = _lay_gia_tri_dong_thamso(r_pc, ["HanHoanThanh", "ThoiHan", "TanSuat"], "")
-                if not cap_do_raw:
-                    cap_do_raw = _lay_gia_tri_dong_thamso(r_pc, ["CapDoDinhGia", "CapDo"], "Cấp 2 - Trung bình")
-                if not diem_raw:
-                    diem_raw = _lay_gia_tri_dong_thamso(r_pc, ["ĐieminhGia", "DiemDinhGia", "Diem"], "")
+    matched_phong, matched_nv, phong_raw, nv_raw = _giai_ma_phong_va_canbo_c2(
+        row_dm=row_dm,
+        df_pc=df_pc,
+        df_cb_gv=df_cb_gv,
+        df_phonghub=df_phonghub,
+        nv_opts=nv_opts,
+        phong_opts=phong_opts,
+    )
 
+    phong_disp = matched_phong or phong_raw
     what_seed = what_raw if what_raw else "\n".join([
         f"Thực hiện công việc cấp 2: {ten_viec}",
         "- ",
@@ -1825,7 +1888,7 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallb
         "- ",
     ])
     where_seed = where_raw if where_raw else "\n".join([
-        phong_raw or "- ",
+        phong_disp or "- ",
         "- ",
         "- ",
     ])
@@ -1838,14 +1901,6 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallb
         "- ",
     ])
 
-    matched_nv = nv_raw if nv_raw in nv_opts else None
-    matched_phong = None
-    if phong_raw:
-        for ph in phong_opts:
-            if str(ph).strip().upper() == phong_raw.upper():
-                matched_phong = ph
-                break
-
     diem_val = _to_int_or_none(diem_raw)
     cap_do_matched = cap_do_raw
     if cap_do_matched not in CAP_DO_DINH_GIA_MAC_DINH:
@@ -1853,6 +1908,12 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallb
             if cap_do_raw and (cap_do_raw.lower() in cd_key.lower() or cd_key.lower() in cap_do_raw.lower()):
                 cap_do_matched = cd_key
                 break
+
+    hint_parts = [f"Danhmuc_c2_webapp — Mã: {ma_dm}"]
+    if phong_disp:
+        hint_parts.append(f"Phòng: {phong_disp}")
+    if matched_nv or nv_raw:
+        hint_parts.append(f"CB: {matched_nv or nv_raw}")
 
     _set_gv_form_values(
         selected_stt=1,
@@ -1862,7 +1923,7 @@ def _nap_dau_viec_tu_thamso_sang_khoi1(row_dm, df_pc, nv_opts, phong_opts, fallb
         where_text=where_seed,
         how_text=how_seed,
         han_text=han_raw or "T+1 17:00",
-        nguoi_dv_hint=f"Danhmuc_c2_webapp — Mã: {ma_dm}" + (f" | Phòng: {phong_raw}" if phong_raw else ""),
+        nguoi_dv_hint=" | ".join(hint_parts),
         chu_tri_viec=matched_nv,
         phong_nhan=matched_phong,
         ma_dm_chuan=ma_dm,
@@ -1881,7 +1942,7 @@ def _khoi_tao_nhap_moi_phat_sinh(nv_opts, phong_opts):
         where_text="\n".join(_WHERE_DEFAULT_LINES),
         how_text="\n".join(_HOW_DEFAULT_LINES),
         han_text="T+1 17:00",
-        nguoi_dv_hint="Công việc phát sinh — người giao có thẩm quyền phê duyệt, mặc định chuyển thẳng Đã giao (Chờ thực hiện).",
+        nguoi_dv_hint="Công việc phát sinh — chuyển thẳng Đã giao (Chờ thực hiện) và thiết lập luồng phê duyệt hoàn thành công việc.",
         chu_tri_viec=nv_opts[0] if nv_opts else None,
         phong_nhan=phong_opts[0] if phong_opts else None,
         ma_dm_chuan="",
@@ -1908,13 +1969,16 @@ def _render_che_do_giao_viec(
     )
     st.markdown("---")
 
+    is_thuong_xuyen = loai_giao_viec.startswith("2")
     is_phat_sinh = loai_giao_viec.startswith("3")
+    uses_completion_flow = is_thuong_xuyen or is_phat_sinh
+
     ma_kl_cur = ""
     chu_tri_hop_kl = nv_opts[0] if nv_opts else ""
     items_kl = []
     row_kl_selected = pd.Series(dtype=object)
 
-    if is_phat_sinh and st.session_state.get("gv_active_source_mode") != "PHAT_SINH":
+    if uses_completion_flow and st.session_state.get("gv_active_source_mode") not in ("THUONG_XUYEN", "PHAT_SINH"):
         st.session_state["gv_duyet_ngay"] = True
 
     if loai_giao_viec.startswith("1"):
@@ -1974,7 +2038,7 @@ def _render_che_do_giao_viec(
             st.session_state["gv_active_ma_kl"] = ma_kl_cur
             _nap_dau_viec_tu_kl_sang_khoi1(items_kl[0], row_kl_selected, nv_opts, phong_opts)
 
-    elif loai_giao_viec.startswith("2"):
+    elif is_thuong_xuyen:
         st.markdown("#### Chọn Công việc cấp 2 từ sheet `Danhmuc_c2_webapp`")
         if dm_source_path:
             st.caption(f"📁 Nguồn tham số: `{dm_source_path}` — Sheet: `Danhmuc_c2_webapp`")
@@ -2022,8 +2086,6 @@ def _render_che_do_giao_viec(
         row_dm_sel = df_dm.loc[picked_dm_idx]
         ma_dm_sel, _ = _xay_dung_ma_va_ten_c2(row_dm_sel, fallback_key=str(picked_dm_idx + 1))
 
-        # Chỉ tự động đổ lại các trường khi chuyển chế độ hoặc đổi sang công việc cấp 2 khác,
-        # giúp người dùng sửa đổi hoặc điền thêm ô trống không bị ghi đè khi tương tác trên form.
         if (
             st.session_state.get("gv_active_source_mode") != "THUONG_XUYEN"
             or st.session_state.get("gv_active_dm_key") != picked_dm_key
@@ -2031,8 +2093,15 @@ def _render_che_do_giao_viec(
             st.session_state["gv_active_source_mode"] = "THUONG_XUYEN"
             st.session_state["gv_active_ma_dm"] = ma_dm_sel
             st.session_state["gv_active_dm_key"] = picked_dm_key
+            st.session_state["gv_duyet_ngay"] = True
             _nap_dau_viec_tu_thamso_sang_khoi1(
-                row_dm_sel, df_pc, nv_opts, phong_opts, fallback_key=str(picked_dm_idx + 1)
+                row_dm_sel=row_dm_sel,
+                df_pc=df_pc,
+                df_cb_gv=df_cb_gv,
+                df_phonghub=df_phonghub,
+                nv_opts=nv_opts,
+                phong_opts=phong_opts,
+                fallback_key=str(picked_dm_idx + 1),
             )
 
     else:
@@ -2089,7 +2158,7 @@ def _render_che_do_giao_viec(
                     _nap_dau_viec_tu_kl_sang_khoi1(it, row_kl_selected, nv_opts, phong_opts)
                     st.rerun()
 
-        elif loai_giao_viec.startswith("2"):
+        elif is_thuong_xuyen:
             st.markdown("#### Khối 2: Dữ liệu tham số `Danhmuc_c2_webapp`")
             if df_dm is not None and not df_dm.empty:
                 st.dataframe(df_dm, use_container_width=True, hide_index=True, height=340)
@@ -2103,7 +2172,7 @@ def _render_che_do_giao_viec(
                 "• **Why**: 3 gạch đầu dòng\n"
                 "• **Where**: 3 gạch đầu dòng\n"
                 "• **How**: 6 gạch đầu dòng\n"
-                "• **Phê duyệt**: Người giao có thẩm quyền -> Chuyển thẳng **Đã giao (Chờ thực hiện)** & thiết lập **Luồng phê duyệt hoàn thành**."
+                "• **Phê duyệt**: Chuyển thẳng **Đã giao (Chờ thực hiện)** & thiết lập **Luồng phê duyệt hoàn thành công việc**."
             )
             diem_prev = int(_to_int_or_none(st.session_state.get("gv_diem_dinh_gia", 20)) or 20)
             st.text_area(
@@ -2176,16 +2245,34 @@ def _render_che_do_giao_viec(
             key="gv_phong_nhan",
         )
 
+        # Lấy danh sách cán bộ thuộc đúng phòng đang chọn (nếu có); không tự ép sai phòng
         nv_theo_phong = []
-        if df_cb_gv is not None and not df_cb_gv.empty:
-            nv_theo_phong = [
-                r["_MA_NV"]
-                for _, r in df_cb_gv.iterrows()
-                if _lay_phong_cua_canbo_duoc_phe_duyet(r["_MA_NV"], df_cb_gv=df_cb_gv, df_phonghub=df_phonghub)[0].upper()
-                == str(phong_nhan or "").strip().upper()
-            ]
+        if df_cb_gv is not None and not df_cb_gv.empty and phong_nhan:
+            p_sel_u = str(phong_nhan).strip().upper()
+            for _, r_cb in df_cb_gv.iterrows():
+                m_cb = _norm_manv_id(r_cb.get("_MA_NV", ""))
+                if not m_cb or m_cb not in nv_opts:
+                    continue
+                ma_ph_row, ten_ph_row, raw_ph_row = _lay_phong_cua_canbo_duoc_phe_duyet(
+                    m_cb, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+                )
+                if p_sel_u in {
+                    str(ma_ph_row or "").strip().upper(),
+                    str(ten_ph_row or "").strip().upper(),
+                    str(raw_ph_row or "").strip().upper(),
+                }:
+                    nv_theo_phong.append(m_cb)
 
-        nv_chutri_choices = nv_theo_phong if (kieu_giao == "Giao PGĐ / Phòng" and nv_theo_phong) else nv_opts
+        cur_chutri_ss = st.session_state.get("gv_chutri_viec")
+        if cur_chutri_ss in nv_opts and cur_chutri_ss not in nv_theo_phong:
+            nv_chutri_choices = [cur_chutri_ss] + [m for m in nv_theo_phong if m != cur_chutri_ss] + [
+                m for m in nv_opts if m != cur_chutri_ss and m not in nv_theo_phong
+            ]
+        elif kieu_giao == "Giao PGĐ / Phòng" and nv_theo_phong:
+            nv_chutri_choices = nv_theo_phong + [m for m in nv_opts if m not in nv_theo_phong]
+        else:
+            nv_chutri_choices = nv_opts
+
         if st.session_state.get("gv_chutri_viec") not in nv_chutri_choices and nv_chutri_choices:
             st.session_state["gv_chutri_viec"] = nv_chutri_choices[0]
 
@@ -2196,10 +2283,14 @@ def _render_che_do_giao_viec(
             key="gv_chutri_viec",
         )
 
-        ma_ph_cb, ten_ph_cb, _ = _lay_phong_cua_canbo_duoc_phe_duyet(
-            chu_tri_viec, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
-        )
-        phong_map_target = ma_ph_cb or phong_nhan
+        # Ưu tiên Phòng/HUB đã chọn hoặc đã đổ từ dòng công việc cấp 2; chỉ lấy phòng của CB nếu chưa có phòng
+        phong_map_target = phong_nhan
+        if not phong_map_target:
+            ma_ph_cb, _, _ = _lay_phong_cua_canbo_duoc_phe_duyet(
+                chu_tri_viec, df_cb_gv=df_cb_gv, df_phonghub=df_phonghub
+            )
+            phong_map_target = ma_ph_cb
+
         tp_phong, pgd_phong, ten_phong_hien_thi = _lay_lanh_dao_theo_phonghub(
             df_phonghub, df_cb_gv, phong_map_target
         )
@@ -2214,7 +2305,7 @@ def _render_che_do_giao_viec(
         tp_txt = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in tp_phong) if tp_phong else "—"
         pgd_txt = ", ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in pgd_phong) if pgd_phong else "—"
         st.caption(
-            f"🏢 Phòng của CB `{chu_tri_viec}`: **{ten_ph_cb or ten_phong_hien_thi}** (`{phong_map_target}`) — "
+            f"🏢 Phòng / HUB: **{ten_phong_hien_thi or phong_map_target}** (`{phong_map_target}`) — "
             f"**TP:** {tp_txt} | **PGĐPT:** {pgd_txt}"
         )
 
@@ -2235,11 +2326,10 @@ def _render_che_do_giao_viec(
         )
 
         chuoi_dich_danh = []
-        if is_phat_sinh:
-            st.markdown("**Luồng phê duyệt hoàn thành (công việc phát sinh):**")
+        if uses_completion_flow:
+            st.markdown("**Luồng phê duyệt hoàn thành công việc:**")
             st.info(
-                "Người giao việc phát sinh là người có thẩm quyền phê duyệt nên giao việc sẽ chuyển thẳng "
-                "**Đã giao (Chờ thực hiện)**; chuỗi dưới đây là **Luồng phê duyệt hoàn thành** khi trình kết quả."
+                "Đầu việc sẽ chuyển thẳng **Đã giao (Chờ thực hiện)**; chuỗi dưới đây là **Luồng phê duyệt hoàn thành công việc** khi trình kết quả."
             )
             default_tp_list = [m for m in tp_phong if m in nv_opts][:1]
             default_pgd_list = [m for m in pgd_phong if m in nv_opts][:1]
@@ -2275,7 +2365,7 @@ def _render_che_do_giao_viec(
                 key="gv_ps_ht_gd",
             )
             them_nguoi = st.multiselect(
-                "Bổ sung người duyệt hoàn thành trước GĐ",
+                "Bổ sung người duyệt hoàn thành công việc trước GĐ",
                 options=nv_opts,
                 default=[],
                 format_func=lambda x: nv_labels.get(x, x),
@@ -2295,10 +2385,10 @@ def _render_che_do_giao_viec(
             chuoi_dich_danh = steps
             nguoi_duyet_dau = chuoi_dich_danh[0] if chuoi_dich_danh else gd_c
             st.caption(
-                "Luồng phê duyệt hoàn thành: "
+                "Luồng phê duyệt hoàn thành công việc: "
                 + " → ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in chuoi_dich_danh)
             )
-            kieu_phe_duyet = "Trình theo chuỗi (Luồng phê duyệt hoàn thành)"
+            kieu_phe_duyet = "Luồng phê duyệt hoàn thành công việc"
         else:
             st.markdown("**Luồng phê duyệt công việc giao:**")
             kieu_phe_duyet = st.radio(
@@ -2368,9 +2458,9 @@ def _render_che_do_giao_viec(
                 st.caption("Chuỗi duyệt: " + " → ".join(_lay_ten_can_bo(m, df_cb_gv=df_cb_gv, nv_labels=nv_labels) for m in chuoi_dich_danh))
 
         han_hoan_thanh = st.text_input("Hạn hoàn thành", key="gv_han")
-        if is_phat_sinh:
+        if uses_completion_flow:
             duyet_ngay = st.checkbox(
-                "Chuyển thẳng 'Đã giao (Chờ thực hiện)' (Mặc định do người giao có thẩm quyền phê duyệt)",
+                "Chuyển thẳng 'Đã giao (Chờ thực hiện)' & áp dụng Luồng phê duyệt hoàn thành công việc",
                 value=True,
                 key="gv_duyet_ngay",
             )
@@ -2378,8 +2468,8 @@ def _render_che_do_giao_viec(
             duyet_ngay = st.checkbox("Chuyển thẳng 'Đã giao (Chờ thực hiện)'", value=False, key="gv_duyet_ngay")
 
         btn_save_label = (
-            "💾 Lưu giao việc phát sinh (Đã giao - Chờ thực hiện)"
-            if is_phat_sinh
+            "💾 Lưu giao việc (Đã giao - Chờ thực hiện)"
+            if uses_completion_flow
             else "💾 Lưu giao việc & Chuyển cấp phê duyệt"
         )
         if st.button(btn_save_label, type="primary", use_container_width=True, key="gv_btn_save_single_task"):
@@ -2388,9 +2478,9 @@ def _render_che_do_giao_viec(
             else:
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 is_ca_nhan = kieu_giao == "Giao thẳng Cá nhân"
-                if is_phat_sinh:
+                if uses_completion_flow:
                     chuoi_str = " -> ".join(_norm_manv_id(x) for x in chuoi_dich_danh if _norm_manv_id(x))
-                    kieu_pd_val = "Luồng phê duyệt hoàn thành"
+                    kieu_pd_val = "Luồng phê duyệt hoàn thành công việc"
                 else:
                     is_straight = kieu_phe_duyet.startswith("Trình thẳng")
                     chuoi_str = (
@@ -2444,9 +2534,9 @@ def _render_che_do_giao_viec(
                     "NguoiDuyetGiaoViec": nguoi_duyet_dau_c if duyet_ngay else "",
                     "ThoiGianDuyetGiaoViec": now_str if duyet_ngay else "",
                     "NoiDungXuLy": (
-                        f"[{now_str}] Giao việc phát sinh ({cap_do_chon}, {int(diem_chon)} điểm) — "
-                        f"Đã giao (Chờ thực hiện), Hạn gốc: {han_clean}"
-                        if is_phat_sinh
+                        f"[{now_str}] Giao việc ({cap_do_chon}, {int(diem_chon)} điểm) — "
+                        f"Đã giao (Chờ thực hiện), Luồng duyệt hoàn thành: {chuoi_str or '—'}, Hạn gốc: {han_clean}"
+                        if uses_completion_flow
                         else f"[{now_str}] Giao việc ({cap_do_chon}, {int(diem_chon)} điểm), Hạn gốc: {han_clean}"
                     ),
                     "KetQuaThucHien": "",
@@ -4234,85 +4324,74 @@ def show_ketluan_giaoviec_page(
         base_dir,
         active_data_dir,
         [
-            "thamso_danhmuc_congviec.xlsx",
             "Thamso_danhmuc_congviec.xlsx",
-            "Thamso_daumuc_giaoviec.xlsx",
-            "Thamso_giaoviec.xlsx",
-            "Thamso_KM.xlsx",
+            "thamso_danhmuc_congviec.xlsx",
+            "DanhMuc_CongViec.xlsx",
+            "Danhmuc_c2_webapp.xlsx",
         ],
-        prefer_params_first=True,
+        prefer_params_first=False,
     )
-    p_luu = os.path.join(shared_data_dir, "Ds_KetLuan_GiaoViec.xlsx")
 
-    df_phonghub = pd.DataFrame(columns=["Tenphonghub", "Maphonghub", "TP", "PGĐPT"])
-    if p_ph and os.path.exists(p_ph):
-        try:
-            df_phonghub = _load_phonghub_cached(p_ph)
-        except Exception as e:
-            st.warning(f"⚠️ Không đọc được `{os.path.basename(p_ph)}`: {e}")
+    df_phonghub = _load_phonghub_cached(p_ph) if p_ph else pd.DataFrame(columns=["Tenphonghub", "Maphonghub", "TP", "PGĐPT"])
+    df_cb_raw = pd.read_excel(p_cb, dtype=str) if (p_cb and os.path.exists(p_cb)) else pd.DataFrame()
+    df_cb_gv = _chuan_hoa_canbo_4cot(df_cb_raw, df_phonghub=df_phonghub) if not df_cb_raw.empty else pd.DataFrame()
+    df_dm, df_pc = _load_daumuc_giaoviec_cached(p_dm) if p_dm else (pd.DataFrame(), pd.DataFrame())
 
-    df_cb_gv = pd.DataFrame()
-    if p_cb and os.path.exists(p_cb):
-        try:
-            df_cb_gv = _chuan_hoa_canbo_4cot(
-                pd.read_excel(p_cb, dtype=str, engine="openpyxl"),
-                df_phonghub=df_phonghub,
-            )
-        except Exception as e:
-            st.warning(f"⚠️ Không đọc được `Thamso_canbo.xlsx`: {e}")
+    p_luu = os.path.join(shared_data_dir, "KetLuan_GiaoViec.xlsx")
 
-    df_dm, df_pc = pd.DataFrame(), pd.DataFrame()
-    if p_dm and os.path.exists(p_dm):
-        try:
-            df_dm, df_pc = _load_daumuc_giaoviec_cached(p_dm)
-        except Exception as e:
-            st.warning(f"⚠️ Không đọc được bảng tham số đầu việc `{os.path.basename(p_dm)}`: {e}")
-
-    df_kl, df_dv = _load_luu_giaoviec(p_luu)
-    df_kl = _chuan_hoa_df_chuoi(df_kl, _KL_TEXT_COLS)
-    df_dv = _chuan_hoa_df_chuoi(df_dv, _DV_TEXT_COLS)
-
-    nv_opts = df_cb_gv["_MA_NV"].tolist() if not df_cb_gv.empty else ["1001", "1002", "1003"]
-    nv_labels = dict(zip(df_cb_gv["_MA_NV"], df_cb_gv["_LABEL_GV"])) if not df_cb_gv.empty else {m: m for m in nv_opts}
+    if not df_cb_gv.empty:
+        nv_opts = df_cb_gv["_MA_NV"].tolist()
+        nv_labels = dict(zip(df_cb_gv["_MA_NV"], df_cb_gv["_LABEL_GV"]))
+    else:
+        nv_opts = ["NV001", "NV002", "NV003", "NV004"]
+        nv_labels = {
+            "NV001": "NV001 — Chuyên viên",
+            "NV002": "NV002 — Phó Trưởng phòng",
+            "NV003": "NV003 — Trưởng phòng",
+            "NV004": "NV004 — Giám đốc",
+        }
 
     if not df_phonghub.empty:
-        phong_opts = [m for m in df_phonghub["Maphonghub"].tolist() if m]
+        phong_opts = df_phonghub["Maphonghub"].tolist()
         phong_labels = {
-            r["Maphonghub"]: f"{r['Tenphonghub']} ({r['Maphonghub']})"
+            r["Maphonghub"]: (
+                f"{r['Maphonghub']} — {r['Tenphonghub']}"
+                if r["Tenphonghub"] and r["Tenphonghub"].upper() != r["Maphonghub"].upper()
+                else r["Tenphonghub"]
+            )
             for _, r in df_phonghub.iterrows()
-            if r["Maphonghub"]
         }
-    elif not df_cb_gv.empty:
-        phong_opts = sorted([p for p in df_cb_gv["_MA_PHONG"].dropna().astype(str).str.strip().unique() if p])
-        phong_labels = {p: p for p in phong_opts}
     else:
-        phong_opts = ["QLHTCS", "QLVHHT", "NQ1", "HUB_NVC"]
-        phong_labels = {
-            "QLHTCS": "Quản lý hệ thống và chính sách (QLHTCS)",
-            "QLVHHT": "Quản lý vận hành hệ thống (QLVHHT)",
-            "NQ1": "Ngân quỹ 1 (NQ1)",
-            "HUB_NVC": "HUB Nguyễn Văn Cừ (HUB_NVC)",
-        }
+        phong_opts = ["PHONG_1", "PHONG_2"]
+        phong_labels = {"PHONG_1": "PHONG_1 — Phòng 1", "PHONG_2": "PHONG_2 — Phòng 2"}
 
-    goi_y_ptp = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["PHÓ TRƯỞNG PHÒNG", "PHO TRUONG PHONG", "PTP", "PP"])
+    goi_y_ptp = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["PHÓ TRƯỞNG PHÒNG", "PHO TRUONG PHONG", "PTP"])
     goi_y_tp = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["TRƯỞNG PHÒNG", "TRUONG PHONG", "TP"])
     goi_y_pgd = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["PHÓ GIÁM ĐỐC", "PHO GIAM DOC", "PGĐ", "PGD"])
     goi_y_gd = _goi_y_nhom_canbo_theo_capbac(df_cb_gv, ["GIÁM ĐỐC", "GIAM DOC", "GĐ", "GD"])
 
-    st.subheader("📋 QUẢN TRỊ KẾT LUẬN & GIAO VIỆC")
+    df_kl, df_dv = _load_luu_giaoviec(p_luu)
+
+    st.markdown("## 📋 Kết luận & Giao việc")
     st.caption(
-        "Luồng chuẩn: **1 - Soạn thảo kết luận** → **2 - Giao việc** (từ kết luận, công việc cấp 2 `Danhmuc_c2_webapp`, hoặc nhập mới phát sinh) "
-        "→ **3 - Xem, Giao tiếp, Gia hạn - Hủy, Xử lý & Phê duyệt** → **4 - Dashboard & Báo cáo**."
+        "Luồng chuẩn: **1 - Soạn thảo kết luận** → **2 - Giao việc** (1. Từ kết luận | 2. Từ công việc thường xuyên | 3. Từ nhập mới công việc phát sinh) "
+        "→ **3 - Xem giao việc, Giao tiếp việc, Gia hạn - Hủy, Xử lý & Phê duyệt** → **4 - Báo cáo & Dashboard**."
     )
 
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "1 - Soạn thảo kết luận",
-        "2 - Giao việc",
-        "3 - Xem giao việc & Phê duyệt",
-        "4 - Dashboard & Báo cáo",
-    ])
+    che_do = st.radio(
+        "Chọn chế độ làm việc:",
+        [
+            "1 - Soạn thảo kết luận",
+            "2 - Giao việc",
+            "3 - Xem giao việc, Giao tiếp việc, Gia hạn - Hủy, Xử lý & Phê duyệt",
+            "4 - Báo cáo & Dashboard",
+        ],
+        horizontal=True,
+        key="gv_main_mode_radio",
+    )
+    st.markdown("---")
 
-    with tab1:
+    if che_do.startswith("1"):
         _render_che_do_soan_ket_luan(
             df_kl=df_kl,
             p_luu=p_luu,
@@ -4324,8 +4403,7 @@ def show_ketluan_giaoviec_page(
             phong_labels=phong_labels,
             df_cb_gv=df_cb_gv,
         )
-
-    with tab2:
+    elif che_do.startswith("2"):
         _render_che_do_giao_viec(
             df_kl=df_kl,
             df_dv=df_dv,
@@ -4344,8 +4422,7 @@ def show_ketluan_giaoviec_page(
             df_pc=df_pc,
             dm_source_path=p_dm or "",
         )
-
-    with tab3:
+    elif che_do.startswith("3"):
         _render_danh_sach_va_duyet_viec(
             df_kl=df_kl,
             df_dv=df_dv,
@@ -4361,8 +4438,7 @@ def show_ketluan_giaoviec_page(
             df_cb_gv=df_cb_gv,
             df_phonghub=df_phonghub,
         )
-
-    with tab4:
+    else:
         _render_bao_cao_dashboard_giaoviec(
             df_kl=df_kl,
             df_dv=df_dv,
